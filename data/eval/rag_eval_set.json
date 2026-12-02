@@ -1,0 +1,128 @@
+[
+  {
+    "id": "Q01",
+    "query": "普通商品七天无理由退货从什么时候开始算？超过7天怎么办？",
+    "expected_doc": "refund_policy",
+    "expected_keywords": ["签收时间", "7 个自然日", "驳回"],
+    "answerable": true
+  },
+  {
+    "id": "Q02",
+    "query": "生鲜水果和企业刻字定制键盘可以七天无理由退货吗？",
+    "expected_doc": "refund_policy",
+    "expected_keywords": ["生鲜", "定制", "不支持"],
+    "answerable": true
+  },
+  {
+    "id": "Q03",
+    "query": "单笔退款超过多少元必须走人工审批？",
+    "expected_doc": "refund_policy",
+    "expected_keywords": ["200.00", "人工审批", "HITL"],
+    "answerable": true
+  },
+  {
+    "id": "Q04",
+    "query": "买家自己拍错规格退货，运费谁出？运费险赔多少？",
+    "expected_doc": "refund_policy",
+    "expected_keywords": ["买家承担", "8–12 元"],
+    "answerable": true
+  },
+  {
+    "id": "Q05",
+    "query": "买家要求把退款打到他朋友的银行卡，可以吗？信用卡退款多久到账？",
+    "expected_doc": "refund_policy",
+    "expected_keywords": ["原路退回", "3–7 个工作日"],
+    "answerable": true
+  },
+  {
+    "id": "Q06",
+    "query": "财务每天跨表对账的差额怎么算？以哪两张表的什么字段为准？",
+    "expected_doc": "reconciliation_sop",
+    "expected_keywords": ["payable_amount", "payment_ledgers", "对账差额"],
+    "answerable": true
+  },
+  {
+    "id": "Q07",
+    "query": "同一笔订单出现两笔扣款流水属于什么异常？怎么处理？",
+    "expected_doc": "reconciliation_sop",
+    "expected_keywords": ["重复扣款", "DISPUTED"],
+    "answerable": true
+  },
+  {
+    "id": "Q08",
+    "query": "支付宝和微信渠道手续费率是多少？全额退款时手续费能扣买家的吗？",
+    "expected_doc": "reconciliation_sop",
+    "expected_keywords": ["0.60%", "不得向买家转嫁"],
+    "answerable": true
+  },
+  {
+    "id": "Q09",
+    "query": "确认多扣款后退还差额为什么要用幂等键？超过200元要审批吗？",
+    "expected_doc": "reconciliation_sop",
+    "expected_keywords": ["idempotency_key", "200.00", "审批"],
+    "answerable": true
+  },
+  {
+    "id": "Q10",
+    "query": "普通现货下单后多久不揽收算超时？物流停滞多久给补偿券？",
+    "expected_doc": "logistics_aftersales",
+    "expected_keywords": ["48 小时", "72 小时", "10 元"],
+    "answerable": true
+  },
+  {
+    "id": "Q11",
+    "query": "快递丢件怎么判定？需要让买家等快递公司理赔完再退款吗？",
+    "expected_doc": "logistics_aftersales",
+    "expected_keywords": ["5 个自然日", "24 小时", "不得要求买家"],
+    "answerable": true
+  },
+  {
+    "id": "Q12",
+    "query": "生鲜水果收到坏果要在多少小时内举证？坏果率超过多少可以全额赔付？",
+    "expected_doc": "logistics_aftersales",
+    "expected_keywords": ["24 小时", "50%", "无需退回"],
+    "answerable": true
+  },
+  {
+    "id": "Q13",
+    "query": "满足什么条件可以触发极速退款？超过200元能极速退款吗？",
+    "expected_doc": "logistics_aftersales",
+    "expected_keywords": ["15%", "已揽收", "200.00"],
+    "answerable": true
+  },
+  {
+    "id": "Q14",
+    "query": "SVIP 会员申请超过 200 元的高额退款可以免审批吗？生鲜举证时效是多少？",
+    "expected_doc": "vip_and_coupon_rules",
+    "expected_keywords": ["36 小时", "不可豁免"],
+    "answerable": true
+  },
+  {
+    "id": "Q15",
+    "query": "整单退款和部分退款时，之前用的满减优惠券分别怎么处理？",
+    "expected_doc": "vip_and_coupon_rules",
+    "expected_keywords": ["有效期内", "不退回", "不额外追扣"],
+    "answerable": true
+  },
+  {
+    "id": "Q16",
+    "query": "什么样的账号会被标记为高风控账号？会有什么限制？",
+    "expected_doc": "vip_and_coupon_rules",
+    "expected_keywords": ["30 个自然日", "5 次", "关闭极速退款"],
+    "answerable": true
+  },
+  {
+    "id": "Q17",
+    "query": "平台支持使用比特币或 USDT 支付订单吗？",
+    "expected_doc": null,
+    "expected_keywords": [],
+    "answerable": false
+  },
+  {
+    "id": "Q18",
+    "query": "杭州总部的员工年终奖发放标准和绩效考核比例是多少？",
+    "expected_doc": null,
+    "expected_keywords": [],
+    "answerable": false
+  }
+]
