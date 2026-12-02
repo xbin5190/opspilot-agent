@@ -1,0 +1,18 @@
+services:
+  opspilot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: opspilot-agent
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - opspilot_data:/app/runtime
+    environment:
+      - DATABASE_URL=sqlite+aiosqlite:////app/runtime/opspilot.db
+    restart: unless-stopped
+
+volumes:
+  opspilot_data:

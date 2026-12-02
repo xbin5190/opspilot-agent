@@ -1,23 +1,76 @@
+from collections import defaultdict, deque
+from datetime import datetime
 import json
+import time
 from typing import Any, AsyncGenerator
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.agent.graph import agent_graph, make_initial_state, resume_agent_after_approval
 from app.agent.schemas import ApprovalDecisionRequest
-from app.config import settings
-from app.db.models import AgentTrace, ApprovalRecord
+from app.config import PROJECT_ROOT, settings
+from app.db.models import AgentTrace, ApprovalRecord, Order, Product
 from app.db.session import AsyncSessionLocal
 from app.mcp_tools.server import ALLOWED_TOOLS, call_mcp_tool, get_shared_retriever
 from app.rag.qa import RAGQAService
 
-app = FastAPI(title="OpsPilot API (Milestone 2)", version="0.2.0")
+app = FastAPI(title="OpsPilot API (Milestone 3)", version="0.3.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 retriever = get_shared_retriever()
 qa_service = RAGQAService(retriever=retriever)
+CHUNK_INDEX = {c.chunk_id: c for c in retriever.chunks}
+
+# 轻量演示限流（单 IP 每 60 秒最多 25 次对话/检索调用，防止公网演示被刷爆额度）
+RATE_LIMIT_WINDOW_SEC = 60
+RATE_LIMIT_MAX_REQ = 25
+_ip_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _check_rate_limit(request: Request) -> None:
+    client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
+        request.client.host if request.client else "local"
+    )
+    now = time.time()
+    q = _ip_buckets[client_ip]
+    while q and now - q[0] > RATE_LIMIT_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= RATE_LIMIT_MAX_REQ:
+        raise HTTPException(
+            status_code=429,
+            detail=f"演示环境触发限流保护（单 IP 每分钟上限 {RATE_LIMIT_MAX_REQ} 次），请稍后再试。",
+        )
+    q.append(now)
+
+
+async def _get_today_tokens_used() -> int:
+    start_of_day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    async with AsyncSessionLocal() as session:
+        stmt = select(func.coalesce(func.sum(AgentTrace.prompt_tokens + AgentTrace.completion_tokens), 0)).where(
+            AgentTrace.created_at >= start_of_day
+        )
+        return int(await session.scalar(stmt) or 0)
+
+
+async def _check_daily_token_budget() -> None:
+    used = await _get_today_tokens_used()
+    if used >= settings.daily_token_budget:
+        raise HTTPException(
+            status_code=429,
+            detail=f"已触发日 Token 预算保护（今日已用 {used} / 上限 {settings.daily_token_budget}）。",
+        )
 
 
 class RAGQueryRequest(BaseModel):
@@ -29,6 +82,8 @@ class RAGQueryRequest(BaseModel):
 class ChatStreamRequest(BaseModel):
     query: str = Field(..., min_length=1, description="用户自然语言工单/对账/退款请求")
     thread_id: str | None = Field(default=None, description="可选会话线程 ID")
+    user_id: str | None = Field(default=None, description="可选当前登录买家 ID（空表示运营客服视角）")
+    attached_order_id: str | None = Field(default=None, description="可选通过订单卡片附带的订单号")
 
 
 def _sse_event(event_type: str, data: dict[str, Any]) -> str:
@@ -37,19 +92,65 @@ def _sse_event(event_type: str, data: dict[str, Any]) -> str:
 
 @app.get("/health")
 async def health():
+    today_tokens = await _get_today_tokens_used()
     return {
         "status": "ok",
-        "milestone": "M2",
+        "milestone": "M3",
         "kb_chunks": len(retriever.chunks),
         "mcp_tools": sorted(ALLOWED_TOOLS),
         "high_risk_refund_threshold": settings.high_risk_refund_threshold,
         "embedding_provider": settings.embedding_provider,
         "fast_llm_model": settings.fast_llm_model,
+        "today_tokens_used": today_tokens,
+        "daily_token_budget": settings.daily_token_budget,
+    }
+
+
+@app.get("/api/demo/users")
+async def list_demo_users():
+    """供控制台渲染买家身份切换器及仿拼多多「点击发送该订单」卡片（数据直查 SQLite）。"""
+    async with AsyncSessionLocal() as session:
+        orders = (await session.execute(select(Order).order_by(Order.user_id.asc(), Order.created_at.desc()))).scalars().all()
+        products = {p.sku_id: p for p in (await session.execute(select(Product))).scalars().all()}
+
+    users_map: dict[str, dict[str, Any]] = {}
+    for o in orders:
+        p = products.get(o.sku_id)
+        entry = users_map.setdefault(
+            o.user_id,
+            {"user_id": o.user_id, "user_tier": o.user_tier, "orders": []},
+        )
+        entry["orders"].append(
+            {
+                "order_id": o.order_id,
+                "product_name": p.name if p else o.sku_id,
+                "category": p.category if p else "",
+                "payable_amount": o.payable_amount,
+                "status": o.status,
+                "supports_7d_return": p.supports_7d_return if p else True,
+            }
+        )
+    return {"users": list(users_map.values())}
+
+
+@app.get("/api/kb/chunk")
+async def get_kb_chunk(chunk_id: str = Query(..., min_length=1, description="片段 ID，例如 refund_policy#c03")):
+    """前端点击 [doc_id#cXX] 溯源徽章时返回对应知识库切片原文。"""
+    chunk = CHUNK_INDEX.get(chunk_id)
+    if chunk is None:
+        raise HTTPException(status_code=404, detail=f"未找到知识库片段 {chunk_id}")
+    return {
+        "chunk_id": chunk.chunk_id,
+        "doc_id": chunk.doc_id,
+        "doc_title": chunk.doc_title,
+        "section_title": chunk.section_title,
+        "content": chunk.content,
     }
 
 
 @app.post("/api/rag/query")
-async def rag_query(req: RAGQueryRequest):
+async def rag_query(req: RAGQueryRequest, request: Request):
+    _check_rate_limit(request)
     try:
         res = await qa_service.answer(query=req.query, top_k=req.top_k, mode=req.mode)
     except Exception as exc:
@@ -77,9 +178,17 @@ async def rag_query(req: RAGQueryRequest):
 
 
 @app.post("/api/chat/stream")
-async def chat_stream(req: ChatStreamRequest):
+async def chat_stream(req: ChatStreamRequest, request: Request):
     """SSE 实时流式推送 Agent 规划思考、工具调用、RAG 溯源、高风险审批挂起与最终总结。"""
-    initial_state, thread_id = make_initial_state(user_query=req.query, thread_id=req.thread_id)
+    _check_rate_limit(request)
+    await _check_daily_token_budget()
+
+    initial_state, thread_id = make_initial_state(
+        user_query=req.query,
+        thread_id=req.thread_id,
+        user_id=req.user_id,
+        attached_order_id=req.attached_order_id,
+    )
     config = {"configurable": {"thread_id": thread_id}}
 
     async def event_generator() -> AsyncGenerator[str, None]:
@@ -89,6 +198,8 @@ async def chat_stream(req: ChatStreamRequest):
                 "thread_id": thread_id,
                 "trace_id": initial_state["trace_id"],
                 "query": req.query,
+                "user_id": initial_state["user_id"],
+                "attached_order_id": initial_state["attached_order_id"],
             },
         )
         try:
@@ -218,7 +329,6 @@ async def decide_approval(approval_id: str, req: ApprovalDecisionRequest):
         if rec is None:
             raise HTTPException(status_code=404, detail=f"未找到审批单 {approval_id}")
 
-        # 重复提交幂等保护：已批准单再次收到批准请求时，走相同 idempotency_key 重放，绝不二次落库退款
         if rec.status != "PENDING":
             if rec.status == "APPROVED" and req.decision == "APPROVE":
                 replay_res = await call_mcp_tool(
@@ -252,7 +362,47 @@ async def decide_approval(approval_id: str, req: ApprovalDecisionRequest):
         thread_id = rec.thread_id
         idempotency_key = rec.idempotency_key
 
-    # 首次审批：调用 LangGraph Command(resume=...) 从断点精确恢复执行
+    # 若服务重启导致内存 Checkpointer 中无该 seed/历史 thread，优雅回退直接落库审批与幂等退款
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = await agent_graph.aget_state(config)
+    if not snapshot or not snapshot.next:
+        async with AsyncSessionLocal() as session:
+            rec = await session.get(ApprovalRecord, approval_id)
+            if rec is None:
+                raise HTTPException(status_code=404, detail=f"未找到审批单 {approval_id}")
+            new_status = "APPROVED" if req.decision == "APPROVE" else "REJECTED"
+            rec.status = new_status
+            rec.reviewer = req.reviewer
+            rec.decided_at = datetime.now()
+            await session.commit()
+            order_id, amount, reason = rec.order_id, rec.amount, rec.reason
+
+        refund_result = None
+        if req.decision == "APPROVE":
+            refund_result = await call_mcp_tool(
+                "create_refund_request",
+                {
+                    "order_id": order_id,
+                    "amount": amount,
+                    "reason": reason,
+                    "idempotency_key": idempotency_key,
+                    "approved_by": req.reviewer,
+                },
+            )
+        return {
+            "approval_id": approval_id,
+            "thread_id": thread_id,
+            "status": "APPROVED" if req.decision == "APPROVE" else "REJECTED",
+            "idempotency_key": idempotency_key,
+            "idempotent_replay": False,
+            "refund_result": refund_result,
+            "final_answer": (
+                f"审批单 {approval_id} 已批准并执行幂等退款（工单号 {refund_result.get('ticket_id')}）。"
+                if req.decision == "APPROVE" and refund_result
+                else f"审批单 {approval_id} 已被 {req.reviewer} 驳回。"
+            ),
+        }
+
     resumed = await resume_agent_after_approval(
         thread_id=thread_id,
         decision=req.decision,
@@ -328,3 +478,26 @@ async def get_trace(trace_id: str):
             "steps": json.loads(row.steps_json),
             "created_at": row.created_at.isoformat(sep=" "),
         }
+
+
+@app.get("/api/eval/report")
+async def get_eval_report():
+    """读取最近一次 30 条 Golden Dataset 自动化对比评测报告。"""
+    report_path = PROJECT_ROOT / "data" / "eval" / "latest_report.json"
+    if not report_path.exists():
+        raise HTTPException(status_code=404, detail="尚未生成评测报告，请先运行 scripts/run_benchmark.sh")
+    return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+# 托管前端静态构建产物（frontend/dist），支持单端口开发与 Docker 公网一键部署
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+if (FRONTEND_DIST / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIST / "assets")), name="assets")
+
+
+@app.get("/")
+async def serve_spa_root():
+    index_html = FRONTEND_DIST / "index.html"
+    if index_html.exists():
+        return FileResponse(str(index_html))
+    return {"message": "OpsPilot API is running. Visit /docs or build frontend/dist for the console UI."}

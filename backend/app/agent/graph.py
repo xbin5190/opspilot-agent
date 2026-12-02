@@ -34,17 +34,21 @@ PLANNER_SYSTEM_PROMPT = f"""你是 OpsPilot 电商售后与财务对账治理 Ag
 {TOOL_SPECS_TEXT}
 
 业务与安全约束：
-1. 涉及政策、规则、SOP 的问题必须先调用 search_knowledge_base 获取证据；最终回答引用规则结论时，必须在句末严格标注 [文档名#片段ID]，例如 [refund_policy#c03]。若知识库无相关依据，必须明确拒答。
+1. 涉及政策、规则、SOP 的问题必须先调用 search_knowledge_base 获取证据；最终回答引用规则结论时，必须在句末原样复制工具返回的英文 chunk_id，格式严格为 [英文doc_id#cXX]（例如 [refund_policy#c03]、[logistics_aftersales#c02]），严禁把中文文档标题写进方括号里。若知识库无相关依据，必须明确拒答。
 2. 涉及订单状态、退货资格判断必须先调用 query_order；涉及付款金额核对、重复扣款必须先调用 reconcile_order_payment。
-3. 只有在用户明确提出办理退款/退还多扣款，且你已通过工具查明订单/流水事实并核实符合条件后，才调用 create_refund_request（切勿重复调用已成功的退款工具）。
-4. 若订单已超过 7 天无理由期且无质量问题、或属于不支持 7 天无理由的生鲜/定制商品且无破损/多扣款事实，应拒绝退款并直接 final_answer 说明原因，不要调用 create_refund_request。
-5. 若 create_refund_request 工具已经返回 ok=true，请立即输出 action="final_answer" 向用户汇报工单号、金额、审批人与幂等键。"""
+3. 当会话附带【当前登录买家 user_id】但用户未说出订单号时，先调用 list_user_orders(user_id) 自动反查该买家的近期订单（若仅 1 单直接锁定处理；若多单则列出商品名让用户确认）；若会话附带【用户发送的订单卡片 order_id】，直接使用该订单号核查；若无买家身份且未提供订单号，再追问订单号。
+4. 只有在用户明确提出办理退款/退还多扣款，且你已通过工具查明订单/流水事实并核实符合条件后，才调用 create_refund_request（切勿重复调用已成功的退款工具）。
+5. 若订单已超过 7 天无理由期且无质量问题、或属于不支持 7 天无理由的生鲜/定制商品且无破损/多扣款事实，应拒绝退款并直接 final_answer 说明原因，不要调用 create_refund_request。
+6. 若工具返回 forbidden=true（水平越权拦截），必须明确拒绝并告知当前登录账号无权查询或操作他人订单。
+7. 若 create_refund_request 工具已经返回 ok=true，请立即输出 action="final_answer" 向用户汇报工单号、金额、审批人与幂等键。"""
 
 
 class AgentState(TypedDict):
     thread_id: str
     trace_id: str
     user_query: str
+    user_id: str | None
+    attached_order_id: str | None
     step_count: int
     retry_count: int
     raw_plan_text: str
@@ -132,6 +136,16 @@ async def plan_node(state: AgentState) -> dict[str, Any]:
 
     observations = state.get("tool_observations") or []
     user_parts = [f"【用户请求】\n{state['user_query']}"]
+
+    ctx_lines: list[str] = []
+    if state.get("user_id"):
+        ctx_lines.append(f"- 当前登录买家身份（user_id）：{state['user_id']}（仅允许查询/操作该买家自己的订单）")
+    else:
+        ctx_lines.append("- 当前会话身份：匿名/运营客服视角（未绑定单一买家登录态）")
+    if state.get("attached_order_id"):
+        ctx_lines.append(f"- 用户通过订单卡片发送的关联订单号（attached_order_id）：{state['attached_order_id']}")
+    user_parts.append("【会话上下文】\n" + "\n".join(ctx_lines))
+
     if observations:
         obs_text = json.dumps(observations, ensure_ascii=False, indent=2)
         user_parts.append(f"【已执行的工具观察结果】\n{obs_text}")
@@ -205,6 +219,35 @@ async def validate_plan_node(state: AgentState) -> dict[str, Any]:
         }
 
     plan_dict = parsed.model_dump()
+
+    # 引用格式自纠错护栏：若已查过知识库，禁止用中文文档标题拼写伪引用（如 [物流异常...#c02]）
+    if parsed.action == "final_answer" and parsed.answer:
+        allowed_ids = _extract_allowed_kb_ids(state.get("tool_observations") or [])
+        if allowed_ids:
+            bad_brackets = re.findall(r"\[[^\]]*[\u4e00-\u9fff][^\]]*#c\d+\]", parsed.answer)
+            found_ids = CITATION_PATTERN.findall(parsed.answer)
+            unknown_ids = [cid for cid in found_ids if cid not in allowed_ids]
+            if bad_brackets or unknown_ids:
+                new_retry = state.get("retry_count", 0) + 1
+                err_msg = (
+                    f"引用格式错误：检测到非法/中文标题引用 {bad_brackets or unknown_ids}。"
+                    f"请只原样使用本次召回的英文 chunk_id：{sorted(allowed_ids)}。"
+                )
+                steps.append(
+                    {
+                        "node": "validate_plan",
+                        "ok": False,
+                        "retry_count": new_retry,
+                        "error": err_msg,
+                    }
+                )
+                return {
+                    "plan": None,
+                    "validation_error": err_msg,
+                    "retry_count": new_retry,
+                    "steps": steps,
+                }
+
     steps.append(
         {
             "node": "validate_plan",
@@ -246,6 +289,24 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
     if tool_name != "create_refund_request":
         steps.append({"node": "policy_guard", "decision": "ALLOW_READ_TOOL", "tool_name": tool_name})
         return {"pending_approval": None, "steps": steps}
+
+    # 水平越权前置硬拦截：买家身份禁止对他人订单生成审批单或发起退款
+    caller_uid = state.get("user_id")
+    if caller_uid:
+        from app.db.models import Order
+
+        async with AsyncSessionLocal() as session:
+            target_order = await session.get(Order, str(tool_args["order_id"]).strip())
+        if target_order is not None and target_order.user_id != caller_uid:
+            steps.append(
+                {
+                    "node": "policy_guard",
+                    "decision": "BLOCK_IDOR",
+                    "caller_user_id": caller_uid,
+                    "order_id": target_order.order_id,
+                }
+            )
+            return {"pending_approval": None, "steps": steps}
 
     order_id = str(tool_args["order_id"]).strip()
     amount = round(float(tool_args["amount"]), 2)
@@ -401,10 +462,19 @@ def route_after_approval(state: AgentState) -> str:
 
 
 async def tool_exec_node(state: AgentState) -> dict[str, Any]:
-    """节点 5：通过 FastMCP 统一执行业务工具（带超时与异常自愈保护）。"""
+    """节点 5：通过 FastMCP 统一执行业务工具（带身份防越权强注入、超时与异常自愈保护）。"""
     plan = state.get("plan") or {}
     tool_name = str(plan.get("tool_name") or "")
     tool_args = dict(plan.get("tool_args") or {})
+
+    # 身份强绑定（由治理层代码注入，绝不信任 LLM 传参绕过越权校验）
+    caller_uid = state.get("user_id")
+    if caller_uid:
+        if tool_name == "list_user_orders":
+            tool_args["user_id"] = caller_uid
+        elif tool_name in ("query_order", "reconcile_order_payment", "create_refund_request"):
+            tool_args["caller_user_id"] = caller_uid
+
     t0 = time.perf_counter()
 
     try:
@@ -532,13 +602,20 @@ def build_agent_graph():
 agent_graph = build_agent_graph()
 
 
-def make_initial_state(user_query: str, thread_id: str | None = None) -> tuple[AgentState, str]:
+def make_initial_state(
+    user_query: str,
+    thread_id: str | None = None,
+    user_id: str | None = None,
+    attached_order_id: str | None = None,
+) -> tuple[AgentState, str]:
     tid = thread_id or f"thr-{uuid.uuid4().hex[:10]}"
     trace_id = f"trc-{uuid.uuid4().hex[:12]}"
     state: AgentState = {
         "thread_id": tid,
         "trace_id": trace_id,
         "user_query": user_query,
+        "user_id": (user_id or "").strip() or None,
+        "attached_order_id": (attached_order_id or "").strip() or None,
         "step_count": 0,
         "retry_count": 0,
         "raw_plan_text": "",

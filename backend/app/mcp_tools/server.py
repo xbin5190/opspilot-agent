@@ -27,13 +27,55 @@ def get_shared_retriever() -> HybridRetriever:
 
 
 @mcp.tool()
-async def query_order(order_id: str) -> dict[str, Any]:
-    """根据订单号查询订单详情、商品退换属性、签收天数及已有售后工单。"""
+async def list_user_orders(user_id: str) -> dict[str, Any]:
+    """查询指定买家名下的近期订单列表（用于买家未报订单号时自动反查并做歧义消解）。"""
+    clean_uid = user_id.strip()
+    async with AsyncSessionLocal() as session:
+        orders = (
+            await session.execute(
+                select(Order)
+                .where(Order.user_id == clean_uid)
+                .order_by(Order.created_at.desc())
+            )
+        ).scalars().all()
+
+        items = []
+        for o in orders:
+            product = await session.get(Product, o.sku_id)
+            days_since_delivery = None
+            if o.delivered_at is not None:
+                days_since_delivery = round((REFERENCE_NOW - o.delivered_at).total_seconds() / 86400.0, 2)
+            items.append(
+                {
+                    "order_id": o.order_id,
+                    "user_id": o.user_id,
+                    "user_tier": o.user_tier,
+                    "status": o.status,
+                    "payable_amount": o.payable_amount,
+                    "product_name": product.name if product else o.sku_id,
+                    "category": product.category if product else "",
+                    "days_since_delivery": days_since_delivery,
+                    "created_at": o.created_at.isoformat(sep=" "),
+                }
+            )
+        return {"user_id": clean_uid, "count": len(items), "orders": items}
+
+
+@mcp.tool()
+async def query_order(order_id: str, caller_user_id: str | None = None) -> dict[str, Any]:
+    """根据订单号查询订单详情、商品退换属性、签收天数及已有售后工单（买家身份下强制校验归属权防越权）。"""
     clean_id = order_id.strip()
     async with AsyncSessionLocal() as session:
         order = await session.get(Order, clean_id)
         if not order:
             return {"found": False, "order_id": clean_id, "error": f"未找到订单 {clean_id}"}
+        if caller_user_id and order.user_id != caller_user_id.strip():
+            return {
+                "found": False,
+                "forbidden": True,
+                "order_id": clean_id,
+                "error": f"水平越权拦截（IDOR）：当前登录买家 {caller_user_id} 无权查询他人订单 {clean_id}",
+            }
 
         product = await session.get(Product, order.sku_id)
         ticket_rows = (
@@ -89,13 +131,20 @@ async def query_order(order_id: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-async def reconcile_order_payment(order_id: str) -> dict[str, Any]:
+async def reconcile_order_payment(order_id: str, caller_user_id: str | None = None) -> dict[str, Any]:
     """跨表核对订单应付金额（orders）与支付渠道实收流水（payment_ledgers），识别多扣款或重复扣款。"""
     clean_id = order_id.strip()
     async with AsyncSessionLocal() as session:
         order = await session.get(Order, clean_id)
         if not order:
             return {"found": False, "order_id": clean_id, "error": f"未找到订单 {clean_id}"}
+        if caller_user_id and order.user_id != caller_user_id.strip():
+            return {
+                "found": False,
+                "forbidden": True,
+                "order_id": clean_id,
+                "error": f"水平越权拦截（IDOR）：当前登录买家 {caller_user_id} 无权核对他人订单 {clean_id} 的支付流水",
+            }
 
         ledgers = (
             await session.execute(
@@ -173,6 +222,7 @@ async def create_refund_request(
     reason: str,
     idempotency_key: str,
     approved_by: str = "AUTO",
+    caller_user_id: str | None = None,
 ) -> dict[str, Any]:
     """创建已生效的退款售后单，强制按 idempotency_key 幂等防重（重复调用不产生第二笔退款）。"""
     clean_order_id = order_id.strip()
@@ -196,10 +246,16 @@ async def create_refund_request(
             cached["idempotent_replay"] = True
             return cached
 
-        # 2. 校验订单存在
+        # 2. 校验订单存在与买家归属权（防越权退款）
         order = await session.get(Order, clean_order_id)
         if order is None:
             return {"ok": False, "error": f"订单 {clean_order_id} 不存在，无法创建退款单"}
+        if caller_user_id and order.user_id != caller_user_id.strip():
+            return {
+                "ok": False,
+                "forbidden": True,
+                "error": f"水平越权拦截（IDOR）：当前登录买家 {caller_user_id} 无权对他人订单 {clean_order_id} 发起退款",
+            }
 
         # 3. 同事务写入退款工单 + 幂等键记录
         ticket_id = f"TKT-{uuid.uuid4().hex[:8].upper()}"
@@ -238,17 +294,20 @@ async def create_refund_request(
         return payload
 
 
-TOOL_SPECS_TEXT = """可用工具列表（仅允许调用以下 4 个工具）：
-1. query_order(order_id: str)
+TOOL_SPECS_TEXT = """可用工具列表（仅允许调用以下 5 个工具）：
+1. list_user_orders(user_id: str)
+   用途：当会话带有买家身份（user_id）但用户未说出订单号时，自动反查该买家名下的近期订单。
+2. query_order(order_id: str)
    用途：查询订单详情、商品类目、是否支持7天无理由、签收天数及已有售后单。
-2. reconcile_order_payment(order_id: str)
+3. reconcile_order_payment(order_id: str)
    用途：跨表核对订单应付金额与支付流水实收金额，识别差额与重复扣款。
-3. search_knowledge_base(query: str, top_k: int = 3)
+4. search_knowledge_base(query: str, top_k: int = 3)
    用途：检索售后政策与财务对账 SOP，获取带 [doc_id#cXX] 编号的规则证据。
-4. create_refund_request(order_id: str, amount: float, reason: str)
+5. create_refund_request(order_id: str, amount: float, reason: str)
    用途：为已核实符合条件的订单创建退款申请（高额退款 > 200 元将由系统自动拦截并挂起人工审批；无需手填 idempotency_key，系统会自动注入）。"""
 
 ALLOWED_TOOLS = {
+    "list_user_orders",
     "query_order",
     "reconcile_order_payment",
     "search_knowledge_base",

@@ -8,6 +8,7 @@ class AgentPlan(BaseModel):
     thought: str = Field(..., min_length=1, description="本步简短分析思考")
     action: Literal["call_tool", "final_answer"] = Field(..., description="下一步动作类型")
     tool_name: Literal[
+        "list_user_orders",
         "query_order",
         "reconcile_order_payment",
         "search_knowledge_base",
@@ -23,7 +24,10 @@ class AgentPlan(BaseModel):
                 raise ValueError("action 为 call_tool 时必须提供 tool_name")
 
             args = self.tool_args or {}
-            if self.tool_name in ("query_order", "reconcile_order_payment"):
+            if self.tool_name == "list_user_orders":
+                if not str(args.get("user_id", "")).strip():
+                    raise ValueError("list_user_orders 必须提供非空字符串参数 user_id")
+            elif self.tool_name in ("query_order", "reconcile_order_payment"):
                 if not str(args.get("order_id", "")).strip():
                     raise ValueError(f"{self.tool_name} 必须提供非空字符串参数 order_id")
             elif self.tool_name == "search_knowledge_base":
