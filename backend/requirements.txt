@@ -1,4 +1,4 @@
-# OpsPilot 里程碑 1 精简依赖（兼容 WSL Python 3.14，纯 Python / 轻量优先）
+# OpsPilot 里程碑 1 & 2 精简依赖
 fastapi>=0.115.0
 uvicorn>=0.32.0
 sqlalchemy[asyncio]>=2.0.36
@@ -8,3 +8,6 @@ pydantic-settings>=2.6.0
 httpx>=0.28.0
 python-dotenv>=1.0.1
 jieba>=0.42.1
+# 里程碑 2：LangGraph 编排 + FastMCP 工具解耦
+langgraph>=0.4.0
+fastmcp>=2.0.0

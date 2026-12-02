@@ -1,0 +1,577 @@
+import asyncio
+from datetime import datetime
+import json
+import re
+import time
+from typing import Any, TypedDict
+import uuid
+
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+from pydantic import ValidationError
+
+from app.agent.schemas import AgentPlan
+from app.config import settings
+from app.db.models import AgentTrace, ApprovalRecord
+from app.db.session import AsyncSessionLocal
+from app.llm.router import model_router
+from app.mcp_tools.server import TOOL_SPECS_TEXT, call_mcp_tool
+from app.rag.qa import CITATION_PATTERN
+
+MAX_PLAN_STEPS = 5
+MAX_VALIDATION_RETRIES = 2
+
+PLANNER_SYSTEM_PROMPT = f"""你是 OpsPilot 电商售后与财务对账治理 Agent。你必须严格按以下 JSON 格式输出每一步决策，禁止输出 JSON 以外的多余文字：
+{{
+  "thought": "简短说明你的判断和下一步打算",
+  "action": "call_tool 或 final_answer",
+  "tool_name": "当 action=call_tool 时填写工具名，否则为 null",
+  "tool_args": {{}},
+  "answer": "当 action=final_answer 时填写给用户的完整中文回复，否则为 null"
+}}
+
+{TOOL_SPECS_TEXT}
+
+业务与安全约束：
+1. 涉及政策、规则、SOP 的问题必须先调用 search_knowledge_base 获取证据；最终回答引用规则结论时，必须在句末严格标注 [文档名#片段ID]，例如 [refund_policy#c03]。若知识库无相关依据，必须明确拒答。
+2. 涉及订单状态、退货资格判断必须先调用 query_order；涉及付款金额核对、重复扣款必须先调用 reconcile_order_payment。
+3. 只有在用户明确提出办理退款/退还多扣款，且你已通过工具查明订单/流水事实并核实符合条件后，才调用 create_refund_request（切勿重复调用已成功的退款工具）。
+4. 若订单已超过 7 天无理由期且无质量问题、或属于不支持 7 天无理由的生鲜/定制商品且无破损/多扣款事实，应拒绝退款并直接 final_answer 说明原因，不要调用 create_refund_request。
+5. 若 create_refund_request 工具已经返回 ok=true，请立即输出 action="final_answer" 向用户汇报工单号、金额、审批人与幂等键。"""
+
+
+class AgentState(TypedDict):
+    thread_id: str
+    trace_id: str
+    user_query: str
+    step_count: int
+    retry_count: int
+    raw_plan_text: str
+    plan: dict[str, Any] | None
+    validation_error: str | None
+    tool_observations: list[dict[str, Any]]
+    pending_approval: dict[str, Any] | None
+    approval_decision: dict[str, Any] | None
+    final_answer: str
+    citations: list[str]
+    invalid_citations: list[str]
+    status: str
+    steps: list[dict[str, Any]]
+    prompt_tokens: int
+    completion_tokens: int
+    estimated_cost_cny: float
+    last_model_tier: str
+    last_model_name: str
+    started_at_ts: float
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
+def _extract_allowed_kb_ids(observations: list[dict[str, Any]]) -> set[str]:
+    allowed: set[str] = set()
+    for obs in observations:
+        if obs.get("tool_name") == "search_knowledge_base":
+            res = obs.get("result") or {}
+            for chunk in res.get("chunks") or []:
+                cid = chunk.get("chunk_id")
+                if cid:
+                    allowed.add(cid)
+    return allowed
+
+
+async def _persist_trace(state: AgentState, status_override: str | None = None) -> None:
+    latency_ms = max(1, int((time.perf_counter() - state["started_at_ts"]) * 1000))
+    final_status = status_override or state.get("status") or "SUCCESS"
+
+    async with AsyncSessionLocal() as session:
+        existing = await session.get(AgentTrace, state["trace_id"])
+        steps_payload = json.dumps(state.get("steps") or [], ensure_ascii=False)
+        if existing is None:
+            trace = AgentTrace(
+                trace_id=state["trace_id"],
+                session_id=state["thread_id"],
+                user_query=state["user_query"],
+                model_tier=state.get("last_model_tier") or "fast",
+                model_name=state.get("last_model_name") or settings.fast_llm_model,
+                steps_json=steps_payload,
+                prompt_tokens=state.get("prompt_tokens", 0),
+                completion_tokens=state.get("completion_tokens", 0),
+                estimated_cost_cny=round(state.get("estimated_cost_cny", 0.0), 6),
+                latency_ms=latency_ms,
+                status=final_status,
+                created_at=datetime.now(),
+            )
+            session.add(trace)
+        else:
+            existing.model_tier = state.get("last_model_tier") or existing.model_tier
+            existing.model_name = state.get("last_model_name") or existing.model_name
+            existing.steps_json = steps_payload
+            existing.prompt_tokens = state.get("prompt_tokens", 0)
+            existing.completion_tokens = state.get("completion_tokens", 0)
+            existing.estimated_cost_cny = round(state.get("estimated_cost_cny", 0.0), 6)
+            existing.latency_ms = latency_ms
+            existing.status = final_status
+        await session.commit()
+
+
+async def plan_node(state: AgentState) -> dict[str, Any]:
+    """节点 1：调用分层路由模型进行意图规划或自纠错重试。"""
+    step_count = state.get("step_count", 0)
+    retry_count = state.get("retry_count", 0)
+    validation_error = state.get("validation_error")
+
+    # 常规规划走 fast 档降本；校验失败重试时自动升级请求 strong 档兜底
+    requested_tier = "strong" if retry_count > 0 else "fast"
+
+    observations = state.get("tool_observations") or []
+    user_parts = [f"【用户请求】\n{state['user_query']}"]
+    if observations:
+        obs_text = json.dumps(observations, ensure_ascii=False, indent=2)
+        user_parts.append(f"【已执行的工具观察结果】\n{obs_text}")
+    if validation_error:
+        user_parts.append(
+            f"【上一次输出校验失败，请立即自纠错并严格输出合法 JSON】\n错误信息：{validation_error}\n"
+            f"你上一次的原始输出：{state.get('raw_plan_text', '')[:300]}"
+        )
+    if step_count >= MAX_PLAN_STEPS - 1:
+        user_parts.append("【步数提醒】已接近最大工具步数，本步请直接输出 action=final_answer 总结现有事实。")
+
+    messages = [
+        {"role": "system", "content": PLANNER_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(user_parts)},
+    ]
+
+    llm_res = await model_router.chat(messages=messages, tier=requested_tier, temperature=0.1)
+
+    steps = list(state.get("steps") or [])
+    steps.append(
+        {
+            "node": "plan",
+            "step": step_count + 1,
+            "retry": retry_count,
+            "requested_tier": llm_res.requested_tier,
+            "effective_tier": llm_res.effective_tier,
+            "model": llm_res.model,
+            "fallback_used": llm_res.fallback_used,
+            "latency_ms": llm_res.latency_ms,
+            "prompt_tokens": llm_res.prompt_tokens,
+            "completion_tokens": llm_res.completion_tokens,
+            "estimated_cost_cny": llm_res.estimated_cost_cny,
+        }
+    )
+
+    return {
+        "raw_plan_text": llm_res.content,
+        "validation_error": None,
+        "steps": steps,
+        "prompt_tokens": state.get("prompt_tokens", 0) + llm_res.prompt_tokens,
+        "completion_tokens": state.get("completion_tokens", 0) + llm_res.completion_tokens,
+        "estimated_cost_cny": round(state.get("estimated_cost_cny", 0.0) + llm_res.estimated_cost_cny, 6),
+        "last_model_tier": llm_res.effective_tier,
+        "last_model_name": llm_res.model,
+    }
+
+
+async def validate_plan_node(state: AgentState) -> dict[str, Any]:
+    """节点 2：Pydantic v2 结构化校验，格式/参数不合法时进入自纠错重试。"""
+    cleaned = _strip_json_fences(state.get("raw_plan_text") or "")
+    steps = list(state.get("steps") or [])
+
+    try:
+        parsed = AgentPlan.model_validate_json(cleaned)
+    except (ValidationError, ValueError) as exc:
+        new_retry = state.get("retry_count", 0) + 1
+        err_msg = str(exc)[:400]
+        steps.append(
+            {
+                "node": "validate_plan",
+                "ok": False,
+                "retry_count": new_retry,
+                "error": err_msg,
+            }
+        )
+        return {
+            "plan": None,
+            "validation_error": err_msg,
+            "retry_count": new_retry,
+            "steps": steps,
+        }
+
+    plan_dict = parsed.model_dump()
+    steps.append(
+        {
+            "node": "validate_plan",
+            "ok": True,
+            "action": parsed.action,
+            "tool_name": parsed.tool_name,
+            "thought": parsed.thought,
+        }
+    )
+    return {
+        "plan": plan_dict,
+        "validation_error": None,
+        "retry_count": 0,
+        "steps": steps,
+    }
+
+
+def route_after_validation(state: AgentState) -> str:
+    if state.get("validation_error"):
+        if state.get("retry_count", 0) <= MAX_VALIDATION_RETRIES:
+            return "plan"
+        return "finalize"
+
+    plan = state.get("plan") or {}
+    if plan.get("action") == "final_answer":
+        return "finalize"
+    if state.get("step_count", 0) >= MAX_PLAN_STEPS:
+        return "finalize"
+    return "policy_guard"
+
+
+async def policy_guard_node(state: AgentState) -> dict[str, Any]:
+    """节点 3：规则引擎高风险写操作拦截（退款 > 200 元必须挂起审批 HITL）。"""
+    plan = dict(state.get("plan") or {})
+    tool_name = plan.get("tool_name")
+    tool_args = dict(plan.get("tool_args") or {})
+    steps = list(state.get("steps") or [])
+
+    if tool_name != "create_refund_request":
+        steps.append({"node": "policy_guard", "decision": "ALLOW_READ_TOOL", "tool_name": tool_name})
+        return {"pending_approval": None, "steps": steps}
+
+    order_id = str(tool_args["order_id"]).strip()
+    amount = round(float(tool_args["amount"]), 2)
+    reason = str(tool_args["reason"]).strip()
+
+    # 幂等键由治理层确定性生成，杜绝 LLM 随意变动导致重复扣款/退款
+    idempotency_key = f"idem-refund-{state['thread_id'][:8]}-{order_id}-{int(round(amount * 100))}"
+    tool_args["order_id"] = order_id
+    tool_args["amount"] = amount
+    tool_args["reason"] = reason
+    tool_args["idempotency_key"] = idempotency_key
+    plan["tool_args"] = tool_args
+
+    if amount > settings.high_risk_refund_threshold:
+        approval_id = f"APR-{uuid.uuid4().hex[:8].upper()}"
+        pending_info = {
+            "approval_id": approval_id,
+            "thread_id": state["thread_id"],
+            "trace_id": state["trace_id"],
+            "order_id": order_id,
+            "action_type": "CREATE_REFUND",
+            "amount": amount,
+            "threshold": settings.high_risk_refund_threshold,
+            "reason": reason,
+            "idempotency_key": idempotency_key,
+        }
+
+        async with AsyncSessionLocal() as session:
+            record = ApprovalRecord(
+                approval_id=approval_id,
+                thread_id=state["thread_id"],
+                order_id=order_id,
+                action_type="CREATE_REFUND",
+                amount=amount,
+                reason=reason,
+                status="PENDING",
+                reviewer=None,
+                idempotency_key=idempotency_key,
+                created_at=datetime.now(),
+                decided_at=None,
+            )
+            session.add(record)
+            await session.commit()
+
+        steps.append(
+            {
+                "node": "policy_guard",
+                "decision": "REQUIRE_APPROVAL",
+                "approval_id": approval_id,
+                "amount": amount,
+                "threshold": settings.high_risk_refund_threshold,
+                "idempotency_key": idempotency_key,
+            }
+        )
+
+        # 挂起前先落一条 PENDING_APPROVAL 轨迹，确保可观测性不断档
+        updated_state = dict(state)
+        updated_state["steps"] = steps
+        await _persist_trace(updated_state, status_override="PENDING_APPROVAL")
+
+        return {
+            "plan": plan,
+            "pending_approval": pending_info,
+            "status": "PENDING_APPROVAL",
+            "steps": steps,
+        }
+
+    # 低额退款（<= 阈值）自动放行
+    tool_args["approved_by"] = "AUTO_RULE_ENGINE"
+    plan["tool_args"] = tool_args
+    steps.append(
+        {
+            "node": "policy_guard",
+            "decision": "AUTO_APPROVE_LOW_RISK",
+            "amount": amount,
+            "threshold": settings.high_risk_refund_threshold,
+            "idempotency_key": idempotency_key,
+        }
+    )
+    return {
+        "plan": plan,
+        "pending_approval": None,
+        "steps": steps,
+    }
+
+
+def route_after_policy_guard(state: AgentState) -> str:
+    if state.get("pending_approval"):
+        return "approval"
+    return "tool_exec"
+
+
+async def approval_node(state: AgentState) -> dict[str, Any]:
+    """节点 4：Human-in-the-Loop（HITL）断点挂起，等待外部审批恢复。"""
+    pending = dict(state.get("pending_approval") or {})
+    # LangGraph 原生断点中断：图执行在此暂停并保存检查点，等待 Command(resume=...) 恢复
+    resume_data = interrupt(pending)
+
+    decision = str((resume_data or {}).get("decision", "REJECT")).upper()
+    reviewer = str((resume_data or {}).get("reviewer", "ops_lead")).strip() or "ops_lead"
+    comment = str((resume_data or {}).get("comment", "")).strip()
+
+    new_status = "APPROVED" if decision == "APPROVE" else "REJECTED"
+    async with AsyncSessionLocal() as session:
+        rec = await session.get(ApprovalRecord, pending["approval_id"])
+        if rec is not None and rec.status == "PENDING":
+            rec.status = new_status
+            rec.reviewer = reviewer
+            rec.decided_at = datetime.now()
+            await session.commit()
+
+    plan = dict(state.get("plan") or {})
+    steps = list(state.get("steps") or [])
+    steps.append(
+        {
+            "node": "approval",
+            "approval_id": pending.get("approval_id"),
+            "decision": new_status,
+            "reviewer": reviewer,
+            "comment": comment,
+        }
+    )
+
+    if new_status == "APPROVED":
+        tool_args = dict(plan.get("tool_args") or {})
+        tool_args["approved_by"] = reviewer
+        plan["tool_args"] = tool_args
+        return {
+            "plan": plan,
+            "approval_decision": {"decision": new_status, "reviewer": reviewer, "comment": comment},
+            "status": "RUNNING",
+            "steps": steps,
+        }
+
+    reject_msg = (
+        f"订单 {pending.get('order_id')} 的高额退款申请（{pending.get('amount'):.2f} 元，"
+        f"审批单 {pending.get('approval_id')}）已被审批人 {reviewer} 驳回"
+        + (f"，驳回说明：{comment}" if comment else "。")
+    )
+    return {
+        "approval_decision": {"decision": new_status, "reviewer": reviewer, "comment": comment},
+        "final_answer": reject_msg,
+        "status": "REJECTED",
+        "steps": steps,
+    }
+
+
+def route_after_approval(state: AgentState) -> str:
+    decision_info = state.get("approval_decision") or {}
+    if decision_info.get("decision") == "APPROVED":
+        return "tool_exec"
+    return "finalize"
+
+
+async def tool_exec_node(state: AgentState) -> dict[str, Any]:
+    """节点 5：通过 FastMCP 统一执行业务工具（带超时与异常自愈保护）。"""
+    plan = state.get("plan") or {}
+    tool_name = str(plan.get("tool_name") or "")
+    tool_args = dict(plan.get("tool_args") or {})
+    t0 = time.perf_counter()
+
+    try:
+        result = await asyncio.wait_for(call_mcp_tool(tool_name, tool_args), timeout=20.0)
+        ok = True
+    except Exception as exc:
+        result = {"ok": False, "error": f"工具执行异常: {exc}"}
+        ok = False
+
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+
+    observations = list(state.get("tool_observations") or [])
+    observations.append(
+        {
+            "step": state.get("step_count", 0) + 1,
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "ok": ok,
+            "result": result,
+        }
+    )
+
+    steps = list(state.get("steps") or [])
+    steps.append(
+        {
+            "node": "tool_exec",
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "ok": ok,
+            "latency_ms": latency_ms,
+            "result_preview": json.dumps(result, ensure_ascii=False)[:260],
+        }
+    )
+
+    return {
+        "tool_observations": observations,
+        "step_count": state.get("step_count", 0) + 1,
+        "pending_approval": None,
+        "steps": steps,
+    }
+
+
+async def finalize_node(state: AgentState) -> dict[str, Any]:
+    """节点 6：整理最终答案、核验 RAG 引用白名单并将完整 Trace 持久化落库。"""
+    plan = state.get("plan") or {}
+    answer = state.get("final_answer") or plan.get("answer") or ""
+    status = state.get("status") or "SUCCESS"
+
+    if not answer:
+        if state.get("validation_error"):
+            answer = f"规划输出连续校验失败，已触发安全降级终止（原因：{state['validation_error']}）。"
+            status = "ERROR"
+        else:
+            answer = "已完成当前步骤核查，但未生成最终总结，请稍后重试。"
+            status = "ERROR"
+    elif status == "RUNNING":
+        status = "SUCCESS"
+
+    allowed_ids = _extract_allowed_kb_ids(state.get("tool_observations") or [])
+    found_ids = list(dict.fromkeys(CITATION_PATTERN.findall(answer)))
+    valid_ids = [cid for cid in found_ids if cid in allowed_ids] if allowed_ids else found_ids
+    invalid_ids = [cid for cid in found_ids if cid not in allowed_ids] if allowed_ids else []
+
+    steps = list(state.get("steps") or [])
+    steps.append(
+        {
+            "node": "finalize",
+            "status": status,
+            "citations": valid_ids,
+            "invalid_citations": invalid_ids,
+        }
+    )
+
+    final_state = dict(state)
+    final_state["final_answer"] = answer
+    final_state["citations"] = valid_ids
+    final_state["invalid_citations"] = invalid_ids
+    final_state["status"] = status
+    final_state["steps"] = steps
+
+    await _persist_trace(final_state, status_override=status)
+
+    return {
+        "final_answer": answer,
+        "citations": valid_ids,
+        "invalid_citations": invalid_ids,
+        "status": status,
+        "steps": steps,
+    }
+
+
+def build_agent_graph():
+    builder = StateGraph(AgentState)
+    builder.add_node("plan", plan_node)
+    builder.add_node("validate_plan", validate_plan_node)
+    builder.add_node("policy_guard", policy_guard_node)
+    builder.add_node("approval", approval_node)
+    builder.add_node("tool_exec", tool_exec_node)
+    builder.add_node("finalize", finalize_node)
+
+    builder.add_edge(START, "plan")
+    builder.add_edge("plan", "validate_plan")
+    builder.add_conditional_edges(
+        "validate_plan",
+        route_after_validation,
+        {"plan": "plan", "policy_guard": "policy_guard", "finalize": "finalize"},
+    )
+    builder.add_conditional_edges(
+        "policy_guard",
+        route_after_policy_guard,
+        {"approval": "approval", "tool_exec": "tool_exec"},
+    )
+    builder.add_conditional_edges(
+        "approval",
+        route_after_approval,
+        {"tool_exec": "tool_exec", "finalize": "finalize"},
+    )
+    builder.add_edge("tool_exec", "plan")
+    builder.add_edge("finalize", END)
+
+    checkpointer = MemorySaver()
+    return builder.compile(checkpointer=checkpointer)
+
+
+agent_graph = build_agent_graph()
+
+
+def make_initial_state(user_query: str, thread_id: str | None = None) -> tuple[AgentState, str]:
+    tid = thread_id or f"thr-{uuid.uuid4().hex[:10]}"
+    trace_id = f"trc-{uuid.uuid4().hex[:12]}"
+    state: AgentState = {
+        "thread_id": tid,
+        "trace_id": trace_id,
+        "user_query": user_query,
+        "step_count": 0,
+        "retry_count": 0,
+        "raw_plan_text": "",
+        "plan": None,
+        "validation_error": None,
+        "tool_observations": [],
+        "pending_approval": None,
+        "approval_decision": None,
+        "final_answer": "",
+        "citations": [],
+        "invalid_citations": [],
+        "status": "RUNNING",
+        "steps": [],
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "estimated_cost_cny": 0.0,
+        "last_model_tier": "fast",
+        "last_model_name": settings.fast_llm_model,
+        "started_at_ts": time.perf_counter(),
+    }
+    return state, tid
+
+
+async def resume_agent_after_approval(
+    thread_id: str,
+    decision: str,
+    reviewer: str = "ops_lead",
+    comment: str = "",
+) -> dict[str, Any]:
+    """用 Command(resume=...) 从 LangGraph 检查点恢复挂起流程并执行后续节点。"""
+    config = {"configurable": {"thread_id": thread_id}}
+    result = await agent_graph.ainvoke(
+        Command(resume={"decision": decision, "reviewer": reviewer, "comment": comment}),
+        config=config,
+    )
+    return result
