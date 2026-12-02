@@ -1,7 +1,6 @@
-from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from datetime import datetime
 import json
-import time
 from typing import Any, AsyncGenerator
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -11,15 +10,36 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
-from app.agent.graph import agent_graph, make_initial_state, resume_agent_after_approval
+from app.agent.graph import (
+    close_graph_checkpointer,
+    get_agent_graph,
+    get_checkpointer_backend,
+    init_graph_checkpointer,
+    make_initial_state,
+    resume_agent_after_approval,
+)
 from app.agent.schemas import ApprovalDecisionRequest
 from app.config import PROJECT_ROOT, settings
 from app.db.models import AgentTrace, ApprovalRecord, Order, Product
 from app.db.session import AsyncSessionLocal
+from app.infra.redis_guard import redis_guard
+from app.llm.router import model_router
 from app.mcp_tools.server import ALLOWED_TOOLS, call_mcp_tool, get_shared_retriever
 from app.rag.qa import RAGQAService
 
-app = FastAPI(title="OpsPilot API (Milestone 3)", version="0.3.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await init_graph_checkpointer()
+    await redis_guard.init()
+    try:
+        yield
+    finally:
+        await redis_guard.close()
+        await close_graph_checkpointer()
+
+
+app = FastAPI(title="OpsPilot API (v2 Production Harness)", version="0.4.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -33,26 +53,24 @@ retriever = get_shared_retriever()
 qa_service = RAGQAService(retriever=retriever)
 CHUNK_INDEX = {c.chunk_id: c for c in retriever.chunks}
 
-# 轻量演示限流（单 IP 每 60 秒最多 25 次对话/检索调用，防止公网演示被刷爆额度）
 RATE_LIMIT_WINDOW_SEC = 60
-RATE_LIMIT_MAX_REQ = 25
-_ip_buckets: dict[str, deque[float]] = defaultdict(deque)
+RATE_LIMIT_MAX_REQ = 60
 
 
-def _check_rate_limit(request: Request) -> None:
+async def _check_rate_limit(request: Request) -> None:
     client_ip = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip() or (
         request.client.host if request.client else "local"
     )
-    now = time.time()
-    q = _ip_buckets[client_ip]
-    while q and now - q[0] > RATE_LIMIT_WINDOW_SEC:
-        q.popleft()
-    if len(q) >= RATE_LIMIT_MAX_REQ:
+    allowed, _ = await redis_guard.check_rate_limit(
+        client_ip=client_ip,
+        limit=RATE_LIMIT_MAX_REQ,
+        window_sec=RATE_LIMIT_WINDOW_SEC,
+    )
+    if not allowed:
         raise HTTPException(
             status_code=429,
-            detail=f"演示环境触发限流保护（单 IP 每分钟上限 {RATE_LIMIT_MAX_REQ} 次），请稍后再试。",
+            detail=f"触发限流保护（单 IP 每分钟上限 {RATE_LIMIT_MAX_REQ} 次），请稍后再试。",
         )
-    q.append(now)
 
 
 async def _get_today_tokens_used() -> int:
@@ -95,7 +113,11 @@ async def health():
     today_tokens = await _get_today_tokens_used()
     return {
         "status": "ok",
-        "milestone": "M3",
+        "milestone": "M4-v2",
+        "database_backend": "postgresql" if settings.is_postgres else "sqlite",
+        "checkpointer_backend": get_checkpointer_backend(),
+        "redis_backend": redis_guard.backend,
+        "circuit_breaker": model_router.get_circuit_status(),
         "kb_chunks": len(retriever.chunks),
         "mcp_tools": sorted(ALLOWED_TOOLS),
         "high_risk_refund_threshold": settings.high_risk_refund_threshold,
@@ -150,7 +172,7 @@ async def get_kb_chunk(chunk_id: str = Query(..., min_length=1, description="片
 
 @app.post("/api/rag/query")
 async def rag_query(req: RAGQueryRequest, request: Request):
-    _check_rate_limit(request)
+    await _check_rate_limit(request)
     try:
         res = await qa_service.answer(query=req.query, top_k=req.top_k, mode=req.mode)
     except Exception as exc:
@@ -180,9 +202,10 @@ async def rag_query(req: RAGQueryRequest, request: Request):
 @app.post("/api/chat/stream")
 async def chat_stream(req: ChatStreamRequest, request: Request):
     """SSE 实时流式推送 Agent 规划思考、工具调用、RAG 溯源、高风险审批挂起与最终总结。"""
-    _check_rate_limit(request)
+    await _check_rate_limit(request)
     await _check_daily_token_budget()
 
+    graph = get_agent_graph()
     initial_state, thread_id = make_initial_state(
         user_query=req.query,
         thread_id=req.thread_id,
@@ -203,7 +226,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
             },
         )
         try:
-            async for update in agent_graph.astream(initial_state, config=config, stream_mode="updates"):
+            async for update in graph.astream(initial_state, config=config, stream_mode="updates"):
                 if "__interrupt__" in update:
                     interrupts = update["__interrupt__"]
                     first = interrupts[0] if interrupts else None
@@ -265,7 +288,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                             )
 
                     elif node_name == "finalize":
-                        snapshot = await agent_graph.aget_state(config)
+                        snapshot = await graph.aget_state(config)
                         vals = snapshot.values if snapshot else {}
                         yield _sse_event(
                             "final",
@@ -323,112 +346,122 @@ async def list_approvals(status: str | None = Query(default=None, description="�
 
 @app.post("/api/approvals/{approval_id}/decision")
 async def decide_approval(approval_id: str, req: ApprovalDecisionRequest):
-    """批准或驳回挂起的高风险操作；对同一审批单重复点击批准时严格触发幂等防重。"""
-    async with AsyncSessionLocal() as session:
-        rec = await session.get(ApprovalRecord, approval_id)
-        if rec is None:
-            raise HTTPException(status_code=404, detail=f"未找到审批单 {approval_id}")
+    """批准或驳回挂起的高风险操作；Redis 分布式锁 + 数据库主键唯一约束双保险防并发重复退款。"""
+    async with redis_guard.distributed_lock(f"approval:{approval_id}", ttl_sec=20, wait_timeout_sec=12.0) as locked:
+        if not locked:
+            raise HTTPException(status_code=409, detail="该审批单正在处理中，请勿并发重复提交。")
 
-        if rec.status != "PENDING":
-            if rec.status == "APPROVED" and req.decision == "APPROVE":
-                replay_res = await call_mcp_tool(
-                    "create_refund_request",
-                    {
-                        "order_id": rec.order_id,
-                        "amount": rec.amount,
-                        "reason": rec.reason,
+        async with AsyncSessionLocal() as session:
+            rec = await session.get(ApprovalRecord, approval_id)
+            if rec is None:
+                raise HTTPException(status_code=404, detail=f"未找到审批单 {approval_id}")
+
+            if rec.status != "PENDING":
+                if rec.status == "APPROVED" and req.decision == "APPROVE":
+                    replay_res = await call_mcp_tool(
+                        "create_refund_request",
+                        {
+                            "order_id": rec.order_id,
+                            "amount": rec.amount,
+                            "reason": rec.reason,
+                            "idempotency_key": rec.idempotency_key,
+                            "approved_by": rec.reviewer or req.reviewer,
+                        },
+                    )
+                    return {
+                        "approval_id": rec.approval_id,
+                        "thread_id": rec.thread_id,
+                        "status": rec.status,
                         "idempotency_key": rec.idempotency_key,
-                        "approved_by": rec.reviewer or req.reviewer,
-                    },
-                )
+                        "idempotent_replay": True,
+                        "refund_result": replay_res,
+                        "lock_backend": redis_guard.backend,
+                        "message": "该审批单已批准并完成退款，本次重复提交命中幂等保护，未产生重复退款。",
+                    }
                 return {
                     "approval_id": rec.approval_id,
                     "thread_id": rec.thread_id,
                     "status": rec.status,
                     "idempotency_key": rec.idempotency_key,
                     "idempotent_replay": True,
-                    "refund_result": replay_res,
-                    "message": "该审批单已批准并完成退款，本次重复提交命中幂等保护，未产生重复退款。",
+                    "lock_backend": redis_guard.backend,
+                    "message": f"该审批单当前已处于终态 {rec.status}，忽略重复操作。",
                 }
+
+            thread_id = rec.thread_id
+            idempotency_key = rec.idempotency_key
+
+        graph = get_agent_graph()
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await graph.aget_state(config)
+        if not snapshot or not snapshot.next:
+            async with AsyncSessionLocal() as session:
+                rec = await session.get(ApprovalRecord, approval_id)
+                if rec is None:
+                    raise HTTPException(status_code=404, detail=f"未找到审批单 {approval_id}")
+                new_status = "APPROVED" if req.decision == "APPROVE" else "REJECTED"
+                rec.status = new_status
+                rec.reviewer = req.reviewer
+                rec.decided_at = datetime.now()
+                await session.commit()
+                order_id, amount, reason = rec.order_id, rec.amount, rec.reason
+
+            refund_result = None
+            if req.decision == "APPROVE":
+                refund_result = await call_mcp_tool(
+                    "create_refund_request",
+                    {
+                        "order_id": order_id,
+                        "amount": amount,
+                        "reason": reason,
+                        "idempotency_key": idempotency_key,
+                        "approved_by": req.reviewer,
+                    },
+                )
             return {
-                "approval_id": rec.approval_id,
-                "thread_id": rec.thread_id,
-                "status": rec.status,
-                "idempotency_key": rec.idempotency_key,
-                "idempotent_replay": True,
-                "message": f"该审批单当前已处于终态 {rec.status}，忽略重复操作。",
+                "approval_id": approval_id,
+                "thread_id": thread_id,
+                "status": "APPROVED" if req.decision == "APPROVE" else "REJECTED",
+                "idempotency_key": idempotency_key,
+                "idempotent_replay": False,
+                "lock_backend": redis_guard.backend,
+                "resumed_from_checkpoint": False,
+                "refund_result": refund_result,
+                "final_answer": (
+                    f"审批单 {approval_id} 已批准并执行幂等退款（工单号 {refund_result.get('ticket_id')}）。"
+                    if req.decision == "APPROVE" and refund_result
+                    else f"审批单 {approval_id} 已被 {req.reviewer} 驳回。"
+                ),
             }
 
-        thread_id = rec.thread_id
-        idempotency_key = rec.idempotency_key
-
-    # 若服务重启导致内存 Checkpointer 中无该 seed/历史 thread，优雅回退直接落库审批与幂等退款
-    config = {"configurable": {"thread_id": thread_id}}
-    snapshot = await agent_graph.aget_state(config)
-    if not snapshot or not snapshot.next:
-        async with AsyncSessionLocal() as session:
-            rec = await session.get(ApprovalRecord, approval_id)
-            if rec is None:
-                raise HTTPException(status_code=404, detail=f"未找到审批单 {approval_id}")
-            new_status = "APPROVED" if req.decision == "APPROVE" else "REJECTED"
-            rec.status = new_status
-            rec.reviewer = req.reviewer
-            rec.decided_at = datetime.now()
-            await session.commit()
-            order_id, amount, reason = rec.order_id, rec.amount, rec.reason
+        resumed = await resume_agent_after_approval(
+            thread_id=thread_id,
+            decision=req.decision,
+            reviewer=req.reviewer,
+            comment=req.comment,
+        )
 
         refund_result = None
-        if req.decision == "APPROVE":
-            refund_result = await call_mcp_tool(
-                "create_refund_request",
-                {
-                    "order_id": order_id,
-                    "amount": amount,
-                    "reason": reason,
-                    "idempotency_key": idempotency_key,
-                    "approved_by": req.reviewer,
-                },
-            )
+        for obs in reversed(resumed.get("tool_observations") or []):
+            if obs.get("tool_name") == "create_refund_request":
+                refund_result = obs.get("result")
+                break
+
         return {
             "approval_id": approval_id,
             "thread_id": thread_id,
+            "trace_id": resumed.get("trace_id"),
             "status": "APPROVED" if req.decision == "APPROVE" else "REJECTED",
             "idempotency_key": idempotency_key,
             "idempotent_replay": False,
+            "lock_backend": redis_guard.backend,
+            "resumed_from_checkpoint": True,
             "refund_result": refund_result,
-            "final_answer": (
-                f"审批单 {approval_id} 已批准并执行幂等退款（工单号 {refund_result.get('ticket_id')}）。"
-                if req.decision == "APPROVE" and refund_result
-                else f"审批单 {approval_id} 已被 {req.reviewer} 驳回。"
-            ),
+            "final_answer": resumed.get("final_answer"),
+            "prompt_tokens": resumed.get("prompt_tokens", 0),
+            "completion_tokens": resumed.get("completion_tokens", 0),
+            "estimated_cost_cny": resumed.get("estimated_cost_cny", 0.0),
         }
-
-    resumed = await resume_agent_after_approval(
-        thread_id=thread_id,
-        decision=req.decision,
-        reviewer=req.reviewer,
-        comment=req.comment,
-    )
-
-    refund_result = None
-    for obs in reversed(resumed.get("tool_observations") or []):
-        if obs.get("tool_name") == "create_refund_request":
-            refund_result = obs.get("result")
-            break
-
-    return {
-        "approval_id": approval_id,
-        "thread_id": thread_id,
-        "trace_id": resumed.get("trace_id"),
-        "status": "APPROVED" if req.decision == "APPROVE" else "REJECTED",
-        "idempotency_key": idempotency_key,
-        "idempotent_replay": False,
-        "refund_result": refund_result,
-        "final_answer": resumed.get("final_answer"),
-        "prompt_tokens": resumed.get("prompt_tokens", 0),
-        "completion_tokens": resumed.get("completion_tokens", 0),
-        "estimated_cost_cny": resumed.get("estimated_cost_cny", 0.0),
-    }
 
 
 @app.get("/api/traces")

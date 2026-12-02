@@ -114,3 +114,15 @@ class AgentTrace(Base):
     latency_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(32), nullable=False)  # SUCCESS / REFUSED / PENDING_APPROVAL / ERROR
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class ConversationMemory(Base):
+    """8. 多轮对话记忆表（v2）：维护历史压缩摘要 + 最近滑动窗口轮次，防止长对话撑爆上下文。"""
+
+    __tablename__ = "conversation_memories"
+
+    thread_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    recent_turns_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    turn_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)

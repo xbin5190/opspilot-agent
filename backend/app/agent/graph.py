@@ -11,6 +11,11 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
+from app.agent.memory import (
+    format_memory_for_prompt,
+    load_conversation_memory,
+    record_turn_and_compress,
+)
 from app.agent.schemas import AgentPlan
 from app.config import settings
 from app.db.models import AgentTrace, ApprovalRecord
@@ -145,6 +150,12 @@ async def plan_node(state: AgentState) -> dict[str, Any]:
     if state.get("attached_order_id"):
         ctx_lines.append(f"- 用户通过订单卡片发送的关联订单号（attached_order_id）：{state['attached_order_id']}")
     user_parts.append("【会话上下文】\n" + "\n".join(ctx_lines))
+
+    # 注入多轮长对话记忆（早期压缩摘要 + 最近滑动窗口原文）
+    mem_summary, mem_recent, _ = await load_conversation_memory(state["thread_id"])
+    mem_prompt = format_memory_for_prompt(mem_summary, mem_recent)
+    if mem_prompt:
+        user_parts.append("【多轮历史记忆】\n" + mem_prompt)
 
     if observations:
         obs_text = json.dumps(observations, ensure_ascii=False, indent=2)
@@ -556,6 +567,15 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
     final_state["steps"] = steps
 
     await _persist_trace(final_state, status_override=status)
+    if status in ("SUCCESS", "REJECTED"):
+        try:
+            await record_turn_and_compress(
+                thread_id=state["thread_id"],
+                user_query=state["user_query"],
+                assistant_answer=answer,
+            )
+        except Exception:
+            pass
 
     return {
         "final_answer": answer,
@@ -566,7 +586,7 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
     }
 
 
-def build_agent_graph():
+def build_agent_graph(checkpointer=None):
     builder = StateGraph(AgentState)
     builder.add_node("plan", plan_node)
     builder.add_node("validate_plan", validate_plan_node)
@@ -595,11 +615,58 @@ def build_agent_graph():
     builder.add_edge("tool_exec", "plan")
     builder.add_edge("finalize", END)
 
-    checkpointer = MemorySaver()
-    return builder.compile(checkpointer=checkpointer)
+    return builder.compile(checkpointer=checkpointer or MemorySaver())
 
 
 agent_graph = build_agent_graph()
+_pg_pool = None
+_checkpointer_backend = "memory"
+
+
+def get_agent_graph():
+    return agent_graph
+
+
+def get_checkpointer_backend() -> str:
+    return _checkpointer_backend
+
+
+async def init_graph_checkpointer() -> str:
+    """v2 启动钩子：PostgreSQL 模式下自动启用 AsyncPostgresSaver 持久化断点；SQLite 回退 MemorySaver。"""
+    global agent_graph, _pg_pool, _checkpointer_backend
+    if not settings.is_postgres:
+        _checkpointer_backend = "memory"
+        return _checkpointer_backend
+
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+    from psycopg_pool import AsyncConnectionPool
+
+    if _pg_pool is not None:
+        return _checkpointer_backend
+
+    pool = AsyncConnectionPool(
+        conninfo=settings.psycopg_dsn,
+        min_size=2,
+        max_size=15,
+        open=False,
+        kwargs={"autocommit": True, "prepare_threshold": 0},
+    )
+    await pool.open()
+    saver = AsyncPostgresSaver(pool)
+    await saver.setup()
+
+    _pg_pool = pool
+    agent_graph = build_agent_graph(checkpointer=saver)
+    _checkpointer_backend = "postgres"
+    return _checkpointer_backend
+
+
+async def close_graph_checkpointer() -> None:
+    global _pg_pool, _checkpointer_backend
+    if _pg_pool is not None:
+        await _pg_pool.close()
+        _pg_pool = None
+        _checkpointer_backend = "memory"
 
 
 def make_initial_state(
@@ -645,9 +712,10 @@ async def resume_agent_after_approval(
     reviewer: str = "ops_lead",
     comment: str = "",
 ) -> dict[str, Any]:
-    """用 Command(resume=...) 从 LangGraph 检查点恢复挂起流程并执行后续节点。"""
+    """用 Command(resume=...) 从 LangGraph 持久检查点恢复挂起流程并执行后续节点。"""
     config = {"configurable": {"thread_id": thread_id}}
-    result = await agent_graph.ainvoke(
+    graph = get_agent_graph()
+    result = await graph.ainvoke(
         Command(resume={"decision": decision, "reviewer": reviewer, "comment": comment}),
         config=config,
     )

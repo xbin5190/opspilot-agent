@@ -5,6 +5,7 @@ from typing import Any
 import uuid
 
 from fastmcp import FastMCP
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select
 
 from app.config import settings
@@ -290,7 +291,17 @@ async def create_refund_request(
         )
         session.add(ticket)
         session.add(idem)
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            # 高并发穿透读校验时由数据库主键唯一约束兜底，回滚并重放已落库幂等响应
+            await session.rollback()
+            existing_after = await session.get(IdempotencyRecord, clean_key)
+            if existing_after is not None:
+                cached = json.loads(existing_after.response_json)
+                cached["idempotent_replay"] = True
+                return cached
+            raise
         return payload
 
 

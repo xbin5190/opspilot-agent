@@ -9,6 +9,8 @@ import jieba
 
 from app.rag.chunker import Chunk, load_kb_chunks
 from app.rag.embeddings import EmbeddingProvider, build_embedding_provider
+from app.rag.pgvector_store import PgVectorStore
+from app.rag.reranker import BaseReranker, MultiFeatureReranker
 
 # 静默 jieba 启动加载词典日志，保持终端输出整洁
 jieba.setLogLevel(logging.WARNING)
@@ -100,33 +102,39 @@ class RetrievedChunk:
 
 
 class HybridRetriever:
-    """BM25 关键词检索 + 向量语义检索 + RRF（Reciprocal Rank Fusion）混合融合器。"""
+    """BM25 关键词检索 + 向量语义检索（内存 / pgvector HNSW）+ RRF 混合融合 + Rerank 精排。"""
 
-    def __init__(self, kb_dir: Path, embedding_provider: EmbeddingProvider | None = None) -> None:
+    def __init__(
+        self,
+        kb_dir: Path,
+        embedding_provider: EmbeddingProvider | None = None,
+        reranker: BaseReranker | None = None,
+    ) -> None:
         self.kb_dir = kb_dir
         self.chunks: list[Chunk] = load_kb_chunks(kb_dir)
+        self.chunk_by_id: dict[str, Chunk] = {c.chunk_id: c for c in self.chunks}
         self.embedding_provider = embedding_provider or build_embedding_provider()
+        self.reranker: BaseReranker = reranker or MultiFeatureReranker()
 
         corpus_tokens = [tokenize(c.content) for c in self.chunks]
         self.bm25 = BM25Index(corpus_tokens)
         self.vectors = self.embedding_provider.embed_texts([c.content for c in self.chunks])
+        self.pgvector_store = PgVectorStore(dim=len(self.vectors[0]) if self.vectors else 384)
 
-    def search(
+    async def sync_to_pgvector(self) -> int:
+        """将全部切片与向量同步写入 PostgreSQL kb_chunks_vec（带 HNSW 索引）。"""
+        return await self.pgvector_store.sync_chunks(self.chunks, self.vectors)
+
+    def _fuse_and_rank(
         self,
         query: str,
-        top_k: int = 3,
-        mode: str = "hybrid",
-        rrf_k: int = 60,
+        q_tokens: list[str],
+        bm25_scores: list[float],
+        vec_scores: list[float],
+        top_k: int,
+        mode: str,
+        rrf_k: int,
     ) -> list[RetrievedChunk]:
-        if not self.chunks:
-            return []
-
-        q_tokens = tokenize(query)
-        bm25_scores = self.bm25.score_all(q_tokens)
-
-        q_vec = self.embedding_provider.embed_query(query)
-        vec_scores = [cosine_similarity(q_vec, doc_vec) for doc_vec in self.vectors]
-
         bm25_order = sorted(range(len(self.chunks)), key=lambda i: bm25_scores[i], reverse=True)
         vec_order = sorted(range(len(self.chunks)), key=lambda i: vec_scores[i], reverse=True)
 
@@ -142,7 +150,6 @@ class HybridRetriever:
             elif mode == "vector":
                 final_score = vec_scores[idx]
             else:
-                # 仅对有正相关的通道计入 RRF，避免零分文档凭默认顺序干扰融合
                 rrf_b = (1.0 / (rrf_k + b_rank)) if bm25_scores[idx] > 0 else 0.0
                 rrf_v = (1.0 / (rrf_k + v_rank)) if vec_scores[idx] > 0 else 0.0
                 final_score = rrf_b + rrf_v
@@ -159,4 +166,42 @@ class HybridRetriever:
             )
 
         results.sort(key=lambda r: r.score, reverse=True)
+        if mode == "hybrid_rerank":
+            coarse_candidates = results[: max(top_k * 3, 10)]
+            return self.reranker.rerank(query=query, candidates=coarse_candidates, query_tokens=q_tokens, top_k=top_k)
         return results[:top_k]
+
+    def search(
+        self,
+        query: str,
+        top_k: int = 3,
+        mode: str = "hybrid_rerank",
+        rrf_k: int = 60,
+    ) -> list[RetrievedChunk]:
+        if not self.chunks:
+            return []
+
+        q_tokens = tokenize(query)
+        bm25_scores = self.bm25.score_all(q_tokens)
+        q_vec = self.embedding_provider.embed_query(query)
+        vec_scores = [cosine_similarity(q_vec, doc_vec) for doc_vec in self.vectors]
+        return self._fuse_and_rank(query, q_tokens, bm25_scores, vec_scores, top_k, mode, rrf_k)
+
+    async def search_with_pgvector(
+        self,
+        query: str,
+        top_k: int = 5,
+        mode: str = "hybrid_rerank",
+        rrf_k: int = 60,
+    ) -> list[RetrievedChunk]:
+        """生产级检索：向量通道直接走 PostgreSQL pgvector HNSW (<=>) 索引，结合 BM25 + RRF + Rerank。"""
+        if not self.chunks:
+            return []
+
+        q_tokens = tokenize(query)
+        bm25_scores = self.bm25.score_all(q_tokens)
+        q_vec = self.embedding_provider.embed_query(query)
+        pg_rows = await self.pgvector_store.vector_search(q_vec, top_k=len(self.chunks))
+        pg_sim_map = {row["chunk_id"]: float(row["cosine_sim"]) for row in pg_rows}
+        vec_scores = [pg_sim_map.get(c.chunk_id, 0.0) for c in self.chunks]
+        return self._fuse_and_rank(query, q_tokens, bm25_scores, vec_scores, top_k, mode, rrf_k)

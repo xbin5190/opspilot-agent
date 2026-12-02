@@ -11,3 +11,10 @@ jieba>=0.42.1
 # 里程碑 2：LangGraph 编排 + FastMCP 工具解耦
 langgraph>=0.4.0
 fastmcp>=2.0.0
+# 里程碑 4（v2）：PostgreSQL + pgvector + 持久 Checkpointer + Redis 并发治理
+asyncpg>=0.30.0
+psycopg[binary]>=3.2.0
+psycopg-pool>=3.2.0
+langgraph-checkpoint-postgres>=2.0.0
+pgvector>=0.3.6
+redis>=5.2.0

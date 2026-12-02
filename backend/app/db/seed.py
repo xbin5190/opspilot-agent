@@ -7,16 +7,18 @@ from app.db.models import (
     AfterSalesTicket,
     AgentTrace,
     ApprovalRecord,
+    ConversationMemory,
     IdempotencyRecord,
     Order,
     PaymentLedger,
     Product,
 )
+from app.config import settings
 from app.db.session import AsyncSessionLocal, Base, engine
 
 
 async def init_and_seed() -> None:
-    """重建 7 张核心表并写入覆盖典型边界场景的模拟数据（可重复执行）。"""
+    """重建 8 张核心业务/治理表并写入覆盖典型边界场景的模拟数据（支持 SQLite 与 PostgreSQL）。"""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
         await conn.run_sync(Base.metadata.create_all)
@@ -276,8 +278,11 @@ async def init_and_seed() -> None:
     ]
 
     async with AsyncSessionLocal() as session:
+        # PostgreSQL 严格强制外键检查，按父表 -> 子表顺序 flush
         session.add_all(products)
+        await session.flush()
         session.add_all(orders)
+        await session.flush()
         session.add_all(ledgers)
         session.add_all(tickets)
         session.add_all(approvals)
@@ -285,8 +290,18 @@ async def init_and_seed() -> None:
         session.add_all(traces)
         await session.commit()
 
-        print("=== OpsPilot 数据库初始化完成（7 张核心表）===")
-        for model in (Product, Order, PaymentLedger, AfterSalesTicket, ApprovalRecord, IdempotencyRecord, AgentTrace):
+        dialect = "PostgreSQL" if settings.is_postgres else "SQLite"
+        print(f"=== OpsPilot 数据库初始化完成（{dialect} · 8 张核心表）===")
+        for model in (
+            Product,
+            Order,
+            PaymentLedger,
+            AfterSalesTicket,
+            ApprovalRecord,
+            IdempotencyRecord,
+            AgentTrace,
+            ConversationMemory,
+        ):
             count = await session.scalar(select(func.count()).select_from(model))
             print(f"  - {model.__tablename__:<20}: {count} 条")
 

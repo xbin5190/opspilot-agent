@@ -8,11 +8,17 @@ class Base(DeclarativeBase):
     """SQLAlchemy 2.0 声明式基类。"""
 
 
-engine = create_async_engine(
-    settings.resolved_database_url,
-    echo=False,
-    future=True,
-)
+engine_kwargs: dict = {"echo": False, "future": True}
+if settings.is_postgres:
+    engine_kwargs.update(
+        {
+            "pool_size": 15,
+            "max_overflow": 25,
+            "pool_pre_ping": True,
+        }
+    )
+
+engine = create_async_engine(settings.resolved_database_url, **engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
