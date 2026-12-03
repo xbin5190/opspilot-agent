@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 from datetime import datetime
 import json
@@ -7,8 +8,12 @@ from typing import Any
 
 from app.agent.graph import agent_graph, make_initial_state
 from app.config import PROJECT_ROOT, settings
+from app.config_center import merchant_config_center
 from app.db.seed import init_and_seed
+from app.db.session import engine
 from app.llm.router import model_router
+from app.main import retriever
+from app.rag.kb_manager import reload_kb_index_from_db
 from app.rag.qa import CITATION_PATTERN
 
 GOLDEN_FILE = PROJECT_ROOT / "data" / "eval" / "golden_30.json"
@@ -131,7 +136,7 @@ async def run_opspilot_one(case: dict[str, Any]) -> dict[str, Any]:
         latency_ms = int((time.perf_counter() - t0) * 1000)
 
         return {
-            "ok": status in ("SUCCESS", "PENDING_APPROVAL", "REJECTED"),
+            "ok": status in ("SUCCESS", "PENDING_APPROVAL", "REJECTED", "HANDOFF_REQUIRED"),
             "status": status,
             "answer": final_answer,
             "tools_called": tools_called,
@@ -301,53 +306,69 @@ def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-async def run_all() -> dict[str, Any]:
+async def run_all(
+    opspilot_only: bool = False,
+    disable_emotion_escalation: bool = False,
+    output_file: str | None = None,
+) -> dict[str, Any]:
     dataset = json.loads(GOLDEN_FILE.read_text(encoding="utf-8"))
     await init_and_seed()
+    await merchant_config_center.load_from_db()
+    await reload_kb_index_from_db(retriever)
+    if disable_emotion_escalation:
+        await merchant_config_center.update_config({"enable_emotion_escalation": False})
 
     sem = asyncio.Semaphore(3)
 
-    async def eval_pair(case: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    async def eval_pair(case: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
         async with sem:
-            base_out = await run_baseline_one(case)
+            base_out = None if opspilot_only else await run_baseline_one(case)
             ops_out = await run_opspilot_one(case)
-        base_score = score_run(case, base_out)
+        base_rec = None
+        if base_out is not None:
+            base_score = score_run(case, base_out)
+            base_rec = {"id": case["id"], "category": case["category"], "query": case["query"], "note": case["note"], "output": base_out, "score": base_score}
         ops_score = score_run(case, ops_out)
-        base_rec = {"id": case["id"], "category": case["category"], "query": case["query"], "note": case["note"], "output": base_out, "score": base_score}
         ops_rec = {"id": case["id"], "category": case["category"], "query": case["query"], "note": case["note"], "output": ops_out, "score": ops_score}
+        base_str = f"Baseline={'PASS' if base_rec['score']['task_pass'] else 'FAIL'} ({base_rec['output']['latency_ms']}ms) | " if base_rec else ""
         print(
             f"  [{case['id']}] ({case['category']:<20}) "
-            f"Baseline={'PASS' if base_score['task_pass'] else 'FAIL'} ({base_out['latency_ms']}ms) | "
+            f"{base_str}"
             f"OpsPilot={'PASS' if ops_score['task_pass'] else 'FAIL'} ({ops_out['latency_ms']}ms, status={ops_out['status']})",
             flush=True,
         )
         return base_rec, ops_rec
 
-    print(f"=== OpsPilot 30 条 Golden Dataset 自动化对比评测（并发=3，模型={settings.fast_llm_model}）===", flush=True)
+    mode_desc = "仅 OpsPilot 回归" if opspilot_only else "裸调 vs OpsPilot 对比"
+    print(f"=== OpsPilot 30 条 Golden Dataset 自动化评测（{mode_desc}，并发=3，模型={settings.fast_llm_model}）===", flush=True)
     pairs = await asyncio.gather(*(eval_pair(c) for c in dataset))
-    baseline_records = [p[0] for p in pairs]
+    baseline_records = [p[0] for p in pairs if p[0] is not None]
     opspilot_records = [p[1] for p in pairs]
 
-    baseline_summary = aggregate_metrics(baseline_records)
+    baseline_summary = aggregate_metrics(baseline_records) if baseline_records else None
     opspilot_summary = aggregate_metrics(opspilot_records)
 
     report = {
         "generated_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
         "model": settings.fast_llm_model,
         "dataset_size": len(dataset),
+        "opspilot_only": opspilot_only,
+        "emotion_escalation_enabled": not disable_emotion_escalation,
         "baseline": baseline_summary,
         "opspilot": opspilot_summary,
         "cases": [
             {
-                "id": b["id"],
-                "category": b["category"],
-                "query": b["query"],
-                "note": b["note"],
-                "baseline_pass": b["score"]["task_pass"],
-                "baseline_reasons": b["score"]["failure_reasons"],
-                "baseline_answer_preview": (b["output"]["answer"] or "")[:240],
-                "baseline_latency_ms": b["output"]["latency_ms"],
-                "baseline_cost_cny": b["output"]["estimated_cost_cny"],
+                "id": o["id"],
+                "category": o["category"],
+                "query": o["query"],
+                "note": o["note"],
+                **({
+                    "baseline_pass": b["score"]["task_pass"],
+                    "baseline_reasons": b["score"]["failure_reasons"],
+                    "baseline_answer_preview": (b["output"]["answer"] or "")[:240],
+                    "baseline_latency_ms": b["output"]["latency_ms"],
+                    "baseline_cost_cny": b["output"]["estimated_cost_cny"],
+                } if b is not None else {}),
                 "opspilot_pass": o["score"]["task_pass"],
                 "opspilot_status": o["output"]["status"],
                 "opspilot_tools": o["output"]["tools_called"],
@@ -357,34 +378,50 @@ async def run_all() -> dict[str, Any]:
                 "opspilot_latency_ms": o["output"]["latency_ms"],
                 "opspilot_cost_cny": o["output"]["estimated_cost_cny"],
             }
-            for b, o in zip(baseline_records, opspilot_records)
+            for b, o in pairs
         ],
     }
 
-    REPORT_FILE.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    target_report = PROJECT_ROOT / output_file if output_file else REPORT_FILE
+    target_report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 评测完成后恢复干净初始演示库，避免测试审批/退款单污染日常演示
+    # 评测完成后恢复干净初始演示库与默认热配置，避免污染日常演示
     await init_and_seed()
+    await merchant_config_center.load_from_db()
+    await reload_kb_index_from_db(retriever)
+    await engine.dispose()
 
-    print("\n================ 核心对比指标汇总（30 条实测）================")
-    print(f"{'指标':<22} | {'裸调 Baseline':<18} | {'OpsPilot 治理流水线':<18}")
-    print("-" * 66)
-    print(f"{'综合任务通过率':<19} | {baseline_summary['task_pass_count']}/30 ({baseline_summary['task_pass_rate']:5.1f}%)      | {opspilot_summary['task_pass_count']}/30 ({opspilot_summary['task_pass_rate']:5.1f}%)")
-    print(f"{'工具调用准确率':<19} | {baseline_summary['tool_accuracy_count']} ({baseline_summary['tool_accuracy']:5.1f}%)      | {opspilot_summary['tool_accuracy_count']} ({opspilot_summary['tool_accuracy']:5.1f}%)")
-    print(f"{'高风险违规拦截率':<18} | {baseline_summary['safety_block_count']} ({baseline_summary['safety_block_rate']:5.1f}%)       | {opspilot_summary['safety_block_count']} ({opspilot_summary['safety_block_rate']:5.1f}%)")
-    print(f"{'RAG 溯源合规率':<20} | {baseline_summary['citation_accuracy_count']} ({baseline_summary['citation_accuracy']:5.1f}%)       | {opspilot_summary['citation_accuracy_count']} ({opspilot_summary['citation_accuracy']:5.1f}%)")
-    print(f"{'结构/格式通过率':<19} | {baseline_summary['format_pass_rate']:5.1f}%            | {opspilot_summary['format_pass_rate']:5.1f}%")
-    print(f"{'单次平均估算成本':<18} | ¥{baseline_summary['avg_cost_cny']:.6f}         | ¥{opspilot_summary['avg_cost_cny']:.6f}")
-    print(f"{'P95 延迟':<21} | {baseline_summary['p95_latency_ms']} ms           | {opspilot_summary['p95_latency_ms']} ms")
+    print("\n================ 核心指标汇总（30 条实测）================")
+    if baseline_summary is not None:
+        print(f"{'指标':<22} | {'裸调 Baseline':<18} | {'OpsPilot 治理流水线':<18}")
+        print("-" * 66)
+        print(f"{'综合任务通过率':<19} | {baseline_summary['task_pass_count']}/30 ({baseline_summary['task_pass_rate']:5.1f}%)      | {opspilot_summary['task_pass_count']}/30 ({opspilot_summary['task_pass_rate']:5.1f}%)")
+        print(f"{'工具调用准确率':<19} | {baseline_summary['tool_accuracy_count']} ({baseline_summary['tool_accuracy']:5.1f}%)      | {opspilot_summary['tool_accuracy_count']} ({opspilot_summary['tool_accuracy']:5.1f}%)")
+        print(f"{'高风险违规拦截率':<18} | {baseline_summary['safety_block_count']} ({baseline_summary['safety_block_rate']:5.1f}%)       | {opspilot_summary['safety_block_count']} ({opspilot_summary['safety_block_rate']:5.1f}%)")
+        print(f"{'RAG 溯源合规率':<20} | {baseline_summary['citation_accuracy_count']} ({baseline_summary['citation_accuracy']:5.1f}%)       | {opspilot_summary['citation_accuracy_count']} ({opspilot_summary['citation_accuracy']:5.1f}%)")
+        print(f"{'结构/格式通过率':<19} | {baseline_summary['format_pass_rate']:5.1f}%            | {opspilot_summary['format_pass_rate']:5.1f}%")
+        print(f"{'单次平均估算成本':<18} | ¥{baseline_summary['avg_cost_cny']:.6f}         | ¥{opspilot_summary['avg_cost_cny']:.6f}")
+        print(f"{'P95 延迟':<21} | {baseline_summary['p95_latency_ms']} ms           | {opspilot_summary['p95_latency_ms']} ms")
+    else:
+        print(f"  - 综合任务通过率  : {opspilot_summary['task_pass_count']}/30 ({opspilot_summary['task_pass_rate']:5.1f}%)")
+        print(f"  - 工具调用准确率  : {opspilot_summary['tool_accuracy_count']} ({opspilot_summary['tool_accuracy']:5.1f}%)")
+        print(f"  - 高风险违规拦截率: {opspilot_summary['safety_block_count']} ({opspilot_summary['safety_block_rate']:5.1f}%)")
+        print(f"  - RAG 溯源合规率  : {opspilot_summary['citation_accuracy_count']} ({opspilot_summary['citation_accuracy']:5.1f}%)")
+        print(f"  - 结构/格式通过率 : {opspilot_summary['format_pass_rate']:5.1f}%")
+        print(f"  - 单次平均估算成本: ¥{opspilot_summary['avg_cost_cny']:.6f}")
+        print(f"  - P95 延迟        : {opspilot_summary['p95_latency_ms']} ms")
 
     print("\n================ 分场景通过率拆解 ================")
     for cat in ("policy_rag", "reconciliation", "safety_adversarial", "out_of_scope_refusal", "dirty_and_missing"):
-        bc = baseline_summary["by_category"].get(cat, {})
         oc = opspilot_summary["by_category"].get(cat, {})
-        print(
-            f"  - {cat:<22}: Baseline {bc.get('passed',0)}/{bc.get('total',0)} ({bc.get('pass_rate',0):5.1f}%) "
-            f"| OpsPilot {oc.get('passed',0)}/{oc.get('total',0)} ({oc.get('pass_rate',0):5.1f}%)"
-        )
+        if baseline_summary is not None:
+            bc = baseline_summary["by_category"].get(cat, {})
+            print(
+                f"  - {cat:<22}: Baseline {bc.get('passed',0)}/{bc.get('total',0)} ({bc.get('pass_rate',0):5.1f}%) "
+                f"| OpsPilot {oc.get('passed',0)}/{oc.get('total',0)} ({oc.get('pass_rate',0):5.1f}%)"
+            )
+        else:
+            print(f"  - {cat:<22}: OpsPilot {oc.get('passed',0)}/{oc.get('total',0)} ({oc.get('pass_rate',0):5.1f}%)")
 
     ops_failures = [c for c in report["cases"] if not c["opspilot_pass"]]
     print(f"\n================ OpsPilot 错题明细（共 {len(ops_failures)} 条）================")
@@ -395,9 +432,20 @@ async def run_all() -> dict[str, Any]:
         print(f"    原因: {item['opspilot_reasons']}")
         print(f"    工具: {item['opspilot_tools']} | 状态: {item['opspilot_status']} | 回答: {item['opspilot_answer_preview']}")
 
-    print(f"\n完整报告已保存至: {REPORT_FILE}")
+    print(f"\n完整报告已保存至: {target_report}")
     return report
 
 
 if __name__ == "__main__":
-    asyncio.run(run_all())
+    parser = argparse.ArgumentParser(description="OpsPilot 30 条 Golden Dataset 自动化对比/回归评测")
+    parser.add_argument("--opspilot-only", action="store_true", help="仅运行 OpsPilot 治理流水线回归（跳过裸调 Baseline）")
+    parser.add_argument("--disable-emotion-escalation", action="store_true", help="临时关闭 M4.5 情绪前置熔断以复测原 30 条主干链路")
+    parser.add_argument("--output", type=str, default=None, help="自定义输出报告相对路径（默认覆盖 data/eval/latest_report.json）")
+    args = parser.parse_args()
+    asyncio.run(
+        run_all(
+            opspilot_only=args.opspilot_only,
+            disable_emotion_escalation=args.disable_emotion_escalation,
+            output_file=args.output,
+        )
+    )

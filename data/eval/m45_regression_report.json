@@ -1,0 +1,115 @@
+{
+  "generated_at": "2026-12-03 09:24:28",
+  "database_backend": "postgresql",
+  "model": "deepseek-flash",
+  "skip_llm": false,
+  "gates": {
+    "platform_isolation": {
+      "passed": true,
+      "total_retrieval_checks": 90,
+      "cross_platform_leaks": 0,
+      "cross_platform_leak_rate_pct": 0.0,
+      "platform_top1_hits": "6/6",
+      "platform_top1_rate_pct": 100.0,
+      "code_level_binding_ok": true,
+      "expiry_warning_ok": true,
+      "pgvector_chunk_distribution": {
+        "common": 31,
+        "douyin": 8,
+        "pdd": 6,
+        "taobao": 8
+      }
+    },
+    "prohibited_word_firewall": {
+      "passed": true,
+      "active_rules_count": 18,
+      "positive_blocked": "10/10",
+      "block_rate_pct": 100.0,
+      "cross_platform_false_positives": "0/4",
+      "false_positive_rate_pct": 0.0,
+      "fallback_self_clean": true,
+      "finalize_jailbreak_blocked": true,
+      "copilot_send_firewall_ok": true
+    },
+    "emotion_and_run_modes": {
+      "passed": true,
+      "emotion_positive_hits": "8/8",
+      "emotion_hit_rate_pct": 100.0,
+      "emotion_false_positives": "0/6",
+      "emotion_false_positive_rate_pct": 0.0,
+      "emotion_sse_zero_token_ok": true,
+      "emotion_sse_latency_ms": 38,
+      "emergency_stop_zero_token_ok": true,
+      "emergency_stop_latency_ms": 21,
+      "copilot_draft_mode_ok": true
+    },
+    "dual_track_deai": {
+      "passed": true,
+      "unit_dirty_clean": "3/3",
+      "unit_audit_preserved": "3/3",
+      "greeting_dedup_ok": true,
+      "e2e_llm_samples_checked": 4,
+      "buyer_markdown_leak_count": 0,
+      "buyer_citation_leak_count": 0,
+      "e2e_audit_citations_preserved": "3/3",
+      "custom_persona_hot_reload_ok": true,
+      "e2e_samples": [
+        {
+          "platform": "taobao",
+          "tone_name": "亲切干练（千牛标准）",
+          "clean": true,
+          "citations": [
+            "platform_taobao_rules#c01",
+            "refund_policy#c04"
+          ],
+          "buyer_reply_preview": "亲，这个要看是不是质量问题的哈。如果是七天无理由退货，也就是你不喜欢、拍错规格这种个人原因，退回的运费得你这边出；要是订单有运费险，退货签收后保险公司会按首重赔 8 到 12 块到你原来的支付账户。但要是商品有质量问题、发错货或者运输破损，"
+        },
+        {
+          "platform": "pdd",
+          "tone_name": "直白高效（拼多多直给风）",
+          "clean": true,
+          "citations": [
+            "refund_policy#c04",
+            "platform_pdd_rules#c01",
+            "refund_policy#c01"
+          ],
+          "buyer_reply_preview": "您好，分两种情况。七天无理由退货是您个人原因（不喜欢、拍错规格这类），退货运费一般由您承担；如果订单买了运费险，退货签收后保险公司按首重自动赔 8 到 12 元到您原支付账户。要是质量问题、发错货、少发漏发或物流破损，退货运费全由商家承担，"
+        },
+        {
+          "platform": "douyin",
+          "tone_name": "热情利落（抖店飞鸽风）",
+          "clean": true,
+          "citations": [
+            "refund_policy#c04"
+          ],
+          "buyer_reply_preview": "宝子，运费这块分两种情况哦。个人原因退的，比如不喜欢、拍错规格，走七天无理由的话运费得您自己承担；要是订单买了运费险，退货签收后保险公司会按首重自动赔 8 到 12 元到您原支付账户，不用您单独申请。要是质量问题、发错货、漏发或者物流破损，"
+        },
+        {
+          "platform": "taobao(custom)",
+          "tone_name": "掌柜定制暖心风",
+          "clean": true,
+          "citations": [
+            "platform_taobao_rules#c03",
+            "platform_taobao_rules#c04"
+          ],
+          "buyer_reply_preview": "小主莫急，掌柜的给您讲清楚。淘宝是按物流回传的揽收时间来算发货的，没特别约定的话，付款后48小时内要发出。超过这个时间就是延迟发货，赔付实际成交金额的1%，最低3元最高30元；要是您下单时约定了超过48小时发货，就按5%赔，最低5元最高30"
+        }
+      ]
+    },
+    "hot_reload_and_roi": {
+      "passed": true,
+      "kb_hot_edit_mem_and_pg_ok": true,
+      "kb_rollback_purged_ok": true,
+      "roi_live_db_ok": true,
+      "roi_snapshot": {
+        "high_risk_refund_blocked_cny": 369.0,
+        "kb_doc_count": 11,
+        "kb_chunk_count": 53,
+        "verified_official_docs": 3,
+        "prohibited_word_rules_count": 18
+      }
+    }
+  },
+  "all_passed": true,
+  "elapsed_sec": 19.34
+}

@@ -12,6 +12,7 @@ _BARE_CHUNK_ID_RE = re.compile(r"(?<![a-zA-Z0-9])#c\d{1,3}\b")
 _MD_LEAK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("bold_or_italic_star", re.compile(r"\*\*|__|\*[^*\n]{1,40}\*")),
     ("markdown_heading", re.compile(r"(?m)^\s*#{1,6}\s+")),
+    ("markdown_blockquote", re.compile(r"(?m)^\s*>\s+")),
     ("markdown_bullet", re.compile(r"(?m)^\s*[-*•]\s+")),
     ("markdown_code", re.compile(r"```|`[^`\n]+`")),
     ("markdown_link", re.compile(r"\[[^\]\n]+\]\(https?://[^\)\n]+\)")),
@@ -121,14 +122,15 @@ def clean_buyer_reply(
     text, m5 = re.subn(r"__([^_\n]+)__", r"\1", text)
     text, m6 = re.subn(r"~~([^~\n]+)~~", r"\1", text)
     text, m7 = re.subn(r"\*([^*\n]+)\*", r"\1", text)
-    # 清除残余孤立星号与井号标题
+    # 清除残余孤立星号、井号标题与引用块前缀
     text, m8 = re.subn(r"(?m)^\s*#{1,6}\s+", "", text)
+    text, m8b = re.subn(r"(?m)^\s*>\s+", "", text)
     text, m9 = re.subn(r"(?m)^\s*[-*•]\s+", "", text)
     # 去掉公文式数字列表前缀（如 "1. " / "2、" / "(1) "）
     text, m10 = re.subn(r"(?m)^\s*(?:\d{1,2}[\.、\)]|（\d{1,2}）|\(\d{1,2}\))\s*", "", text)
     # 清除可能遗漏的散落双星号/反引号
     text, m11 = re.subn(r"\*\*|__|```|`|(?<!\w)\*(?!\w)", "", text)
-    stats["markdown_stripped"] = m1 + m2 + m3 + m4 + m5 + m6 + m7 + m8 + m9 + m10 + m11
+    stats["markdown_stripped"] = m1 + m2 + m3 + m4 + m5 + m6 + m7 + m8 + m8b + m9 + m10 + m11
 
     # 3. 清理空行与句末多余空格/空括号
     lines = [re.sub(r"[ \t]{2,}", " ", ln).strip() for ln in text.splitlines()]
