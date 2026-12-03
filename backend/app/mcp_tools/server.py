@@ -11,6 +11,7 @@ from sqlalchemy import select
 from app.config import settings
 from app.db.models import AfterSalesTicket, IdempotencyRecord, Order, PaymentLedger, Product
 from app.db.session import AsyncSessionLocal
+from app.rag.chunker import compute_expiry_info
 from app.rag.retriever import HybridRetriever
 
 # 与 seed.py 保持同一参考时钟，确保 7 天退货期等边界演示 100% 稳定可复现
@@ -198,23 +199,43 @@ async def reconcile_order_payment(order_id: str, caller_user_id: str | None = No
 
 
 @mcp.tool()
-async def search_knowledge_base(query: str, top_k: int = 3) -> dict[str, Any]:
-    """混合检索电商售后政策与财务对账 SOP，返回带 [doc_id#cXX] 溯源编号的证据片段。"""
+async def search_knowledge_base(
+    query: str,
+    top_k: int = 3,
+    platform: str | None = None,
+) -> dict[str, Any]:
+    """混合检索电商售后政策与财务对账 SOP（强制按 platform 隔离过滤，返回官方出处与核验状态）。"""
     retriever = get_shared_retriever()
-    hits = retriever.search(query=query, top_k=max(1, min(top_k, 6)), mode="hybrid")
-    return {
-        "query": query,
-        "chunks": [
+    hits = retriever.search(
+        query=query,
+        top_k=max(1, min(top_k, 6)),
+        mode="hybrid_rerank",
+        platform=platform,
+    )
+    chunks_out = []
+    for h in hits:
+        exp = compute_expiry_info(h.chunk.verified_at, h.chunk.expires_days)
+        chunks_out.append(
             {
                 "chunk_id": h.chunk.chunk_id,
+                "platform": h.chunk.platform,
                 "section_title": h.chunk.section_title,
                 "content": h.chunk.content,
+                "source_authority": h.chunk.source_authority,
+                "source_url": h.chunk.source_url,
+                "verified_at": h.chunk.verified_at,
+                "verification_status": h.chunk.verification_status,
+                "is_expired": exp["is_expired"],
+                "review_badge": exp["review_badge"],
                 "score": round(h.score, 4),
                 "bm25_score": round(h.bm25_score, 4),
                 "vector_score": round(h.vector_score, 4),
             }
-            for h in hits
-        ],
+        )
+    return {
+        "query": query,
+        "platform": platform or "all",
+        "chunks": chunks_out,
     }
 
 

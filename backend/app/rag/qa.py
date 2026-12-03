@@ -87,9 +87,15 @@ class RAGQAService:
         model_used = data.get("model") or settings.fast_llm_model
         return content, model_used
 
-    async def answer(self, query: str, top_k: int = 3, mode: str = "hybrid") -> QAResponse:
+    async def answer(
+        self,
+        query: str,
+        top_k: int = 3,
+        mode: str = "hybrid",
+        platform: str | None = None,
+    ) -> QAResponse:
         t0 = time.perf_counter()
-        retrieved = self.retriever.search(query=query, top_k=top_k, mode=mode)
+        retrieved = self.retriever.search(query=query, top_k=top_k, mode=mode, platform=platform)
 
         # 第一道护栏：检索置信度过低时直接确定性拒答，省 Token 且杜绝幻觉
         if not self._has_sufficient_evidence(retrieved):

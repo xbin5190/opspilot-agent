@@ -101,8 +101,20 @@ class RetrievedChunk:
     vector_rank: int
 
 
+def resolve_allowed_platforms(platform: str | None) -> set[str] | None:
+    """计算检索允许的平台集合：具体店铺平台允许 (当前平台 + common)，防不同平台规则串台。"""
+    if not platform:
+        return None
+    cleaned = platform.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == "common":
+        return {"common"}
+    return {cleaned, "common"}
+
+
 class HybridRetriever:
-    """BM25 关键词检索 + 向量语义检索（内存 / pgvector HNSW）+ RRF 混合融合 + Rerank 精排。"""
+    """BM25 关键词检索 + 向量语义检索（内存 / pgvector HNSW）+ RRF 混合融合 + Rerank 精排（支持按 platform 强隔离）。"""
 
     def __init__(
         self,
@@ -111,18 +123,28 @@ class HybridRetriever:
         reranker: BaseReranker | None = None,
     ) -> None:
         self.kb_dir = kb_dir
-        self.chunks: list[Chunk] = load_kb_chunks(kb_dir)
-        self.chunk_by_id: dict[str, Chunk] = {c.chunk_id: c for c in self.chunks}
         self.embedding_provider = embedding_provider or build_embedding_provider()
         self.reranker: BaseReranker = reranker or MultiFeatureReranker()
+        self.chunks: list[Chunk] = []
+        self.chunk_by_id: dict[str, Chunk] = {}
+        self.bm25: BM25Index = BM25Index([])
+        self.vectors: list[list[float]] = []
+        self.pgvector_store = PgVectorStore(dim=384)
+        self.reload_from_chunks(load_kb_chunks(kb_dir))
 
+    def reload_from_chunks(self, chunks: list[Chunk]) -> int:
+        """原子重建内存 BM25 与向量索引（支撑知识库在线编辑免重启热更新）。"""
+        self.chunks = list(chunks)
+        self.chunk_by_id = {c.chunk_id: c for c in self.chunks}
         corpus_tokens = [tokenize(c.content) for c in self.chunks]
         self.bm25 = BM25Index(corpus_tokens)
-        self.vectors = self.embedding_provider.embed_texts([c.content for c in self.chunks])
-        self.pgvector_store = PgVectorStore(dim=len(self.vectors[0]) if self.vectors else 384)
+        self.vectors = self.embedding_provider.embed_texts([c.content for c in self.chunks]) if self.chunks else []
+        dim = len(self.vectors[0]) if self.vectors else 384
+        self.pgvector_store = PgVectorStore(dim=dim)
+        return len(self.chunks)
 
     async def sync_to_pgvector(self) -> int:
-        """将全部切片与向量同步写入 PostgreSQL kb_chunks_vec（带 HNSW 索引）。"""
+        """将全部切片与向量同步写入 PostgreSQL kb_chunks_vec（带 platform 列与 HNSW 索引）。"""
         return await self.pgvector_store.sync_chunks(self.chunks, self.vectors)
 
     def _fuse_and_rank(
@@ -134,15 +156,25 @@ class HybridRetriever:
         top_k: int,
         mode: str,
         rrf_k: int,
+        allowed_platforms: set[str] | None = None,
     ) -> list[RetrievedChunk]:
-        bm25_order = sorted(range(len(self.chunks)), key=lambda i: bm25_scores[i], reverse=True)
-        vec_order = sorted(range(len(self.chunks)), key=lambda i: vec_scores[i], reverse=True)
+        candidate_indices = [
+            idx
+            for idx, chunk in enumerate(self.chunks)
+            if allowed_platforms is None or (chunk.platform or "common") in allowed_platforms
+        ]
+        if not candidate_indices:
+            return []
+
+        bm25_order = sorted(candidate_indices, key=lambda i: bm25_scores[i], reverse=True)
+        vec_order = sorted(candidate_indices, key=lambda i: vec_scores[i], reverse=True)
 
         bm25_ranks = {idx: rank for rank, idx in enumerate(bm25_order, start=1)}
         vec_ranks = {idx: rank for rank, idx in enumerate(vec_order, start=1)}
 
         results: list[RetrievedChunk] = []
-        for idx, chunk in enumerate(self.chunks):
+        for idx in candidate_indices:
+            chunk = self.chunks[idx]
             b_rank = bm25_ranks[idx]
             v_rank = vec_ranks[idx]
             if mode == "bm25":
@@ -177,15 +209,17 @@ class HybridRetriever:
         top_k: int = 3,
         mode: str = "hybrid_rerank",
         rrf_k: int = 60,
+        platform: str | None = None,
     ) -> list[RetrievedChunk]:
         if not self.chunks:
             return []
 
+        allowed = resolve_allowed_platforms(platform)
         q_tokens = tokenize(query)
         bm25_scores = self.bm25.score_all(q_tokens)
         q_vec = self.embedding_provider.embed_query(query)
         vec_scores = [cosine_similarity(q_vec, doc_vec) for doc_vec in self.vectors]
-        return self._fuse_and_rank(query, q_tokens, bm25_scores, vec_scores, top_k, mode, rrf_k)
+        return self._fuse_and_rank(query, q_tokens, bm25_scores, vec_scores, top_k, mode, rrf_k, allowed)
 
     async def search_with_pgvector(
         self,
@@ -193,15 +227,21 @@ class HybridRetriever:
         top_k: int = 5,
         mode: str = "hybrid_rerank",
         rrf_k: int = 60,
+        platform: str | None = None,
     ) -> list[RetrievedChunk]:
-        """生产级检索：向量通道直接走 PostgreSQL pgvector HNSW (<=>) 索引，结合 BM25 + RRF + Rerank。"""
+        """生产级检索：向量通道直接走 PostgreSQL pgvector HNSW (<=>) + SQL 侧 platform 强过滤，结合 BM25 + RRF + Rerank。"""
         if not self.chunks:
             return []
 
+        allowed = resolve_allowed_platforms(platform)
         q_tokens = tokenize(query)
         bm25_scores = self.bm25.score_all(q_tokens)
         q_vec = self.embedding_provider.embed_query(query)
-        pg_rows = await self.pgvector_store.vector_search(q_vec, top_k=len(self.chunks))
+        pg_rows = await self.pgvector_store.vector_search(
+            q_vec,
+            top_k=len(self.chunks),
+            platforms=sorted(allowed) if allowed else None,
+        )
         pg_sim_map = {row["chunk_id"]: float(row["cosine_sim"]) for row in pg_rows}
         vec_scores = [pg_sim_map.get(c.chunk_id, 0.0) for c in self.chunks]
-        return self._fuse_and_rank(query, q_tokens, bm25_scores, vec_scores, top_k, mode, rrf_k)
+        return self._fuse_and_rank(query, q_tokens, bm25_scores, vec_scores, top_k, mode, rrf_k, allowed)

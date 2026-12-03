@@ -149,7 +149,9 @@ async def plan_node(state: AgentState) -> dict[str, Any]:
     observations = state.get("tool_observations") or []
     user_parts = [f"【用户请求】\n{state['user_query']}"]
 
-    ctx_lines: list[str] = []
+    ctx_lines: list[str] = [
+        f"- 当前店铺平台（platform）：{state.get('platform', 'taobao')}（知识库检索已按当前平台 + common 强隔离，严禁混用其他电商平台规则）"
+    ]
     if state.get("user_id"):
         ctx_lines.append(f"- 当前登录买家身份（user_id）：{state['user_id']}（仅允许查询/操作该买家自己的订单）")
     else:
@@ -493,6 +495,10 @@ async def tool_exec_node(state: AgentState) -> dict[str, Any]:
     plan = state.get("plan") or {}
     tool_name = str(plan.get("tool_name") or "")
     tool_args = dict(plan.get("tool_args") or {})
+
+    # 平台强绑定（由治理层代码注入，杜绝 LLM 漏传或错传平台引发跨平台规则串台）
+    if tool_name == "search_knowledge_base" and state.get("platform"):
+        tool_args["platform"] = state["platform"]
 
     # 身份强绑定（由治理层代码注入，绝不信任 LLM 传参绕过越权校验）
     caller_uid = state.get("user_id")

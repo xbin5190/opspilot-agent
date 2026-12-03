@@ -16,6 +16,7 @@ from app.db.models import (
     ProhibitedWordRule,
 )
 from app.db.session import AsyncSessionLocal, Base, engine
+from app.rag.chunker import parse_kb_frontmatter
 from app.rag.pgvector_store import PgVectorStore
 
 # 老库增量补列清单：(table_name, col_name, pg_type_def, sqlite_type_def)
@@ -78,13 +79,112 @@ async def _ensure_columns_and_indexes() -> list[str]:
     return applied
 
 
+async def sync_kb_files_to_db(kb_dir: Path | None = None, update_existing_system_docs: bool = False) -> dict[str, int]:
+    """将 data/kb/*.md 同步至 kb_documents（可选更新系统预置文档并自动留存版本快照）。"""
+    now = datetime.now()
+    stats = {"kb_documents_inserted": 0, "kb_documents_updated": 0}
+    target_kb_dir = kb_dir or settings.kb_dir
+    if not target_kb_dir.exists():
+        return stats
+
+    async with AsyncSessionLocal() as session:
+        for md_file in sorted(target_kb_dir.glob("*.md")):
+            doc_id = md_file.stem
+            raw_md = md_file.read_text(encoding="utf-8").strip()
+            meta, body_md = parse_kb_frontmatter(raw_md)
+            title = _extract_md_title(body_md, doc_id)
+            plat = (meta.get("platform") or "common").strip().lower()
+            source_url = (meta.get("source_url") or "").strip()
+            source_authority = (meta.get("source_authority") or "商家内部SOP（初始导入）").strip()
+            verification_status = (
+                meta.get("verification_status") or ("VERIFIED" if source_url else "INTERNAL_SOP")
+            ).strip()
+            try:
+                expires_days = int(meta.get("expires_days") or 90)
+            except ValueError:
+                expires_days = 90
+            verified_dt = now
+            if meta.get("verified_at"):
+                try:
+                    verified_dt = datetime.strptime(meta["verified_at"].strip()[:10], "%Y-%m-%d")
+                except ValueError:
+                    verified_dt = now
+
+            existing = await session.get(KBDocument, doc_id)
+            if existing is None:
+                doc = KBDocument(
+                    doc_id=doc_id,
+                    platform=plat,
+                    title=title,
+                    content_md=raw_md,
+                    source_url=source_url,
+                    source_authority=source_authority,
+                    verified_at=verified_dt,
+                    expires_days=expires_days,
+                    verification_status=verification_status,
+                    version=1,
+                    updated_by="system",
+                    updated_at=now,
+                )
+                session.add(doc)
+                await session.flush()
+                session.add(
+                    KBDocumentVersion(
+                        snapshot_id=f"SNAP-{doc_id[:20]}-v1-{uuid.uuid4().hex[:6]}",
+                        doc_id=doc_id,
+                        version=1,
+                        platform=plat,
+                        title=title,
+                        content_md=raw_md,
+                        source_url=source_url,
+                        verified_at=verified_dt,
+                        change_note="M4.5 初始导入快照",
+                        created_by="system",
+                        created_at=now,
+                    )
+                )
+                stats["kb_documents_inserted"] += 1
+            elif update_existing_system_docs and existing.updated_by == "system" and existing.content_md != raw_md:
+                next_ver = int(existing.version or 1) + 1
+                existing.platform = plat
+                existing.title = title
+                existing.content_md = raw_md
+                existing.source_url = source_url
+                existing.source_authority = source_authority
+                existing.verified_at = verified_dt
+                existing.expires_days = expires_days
+                existing.verification_status = verification_status
+                existing.version = next_ver
+                existing.updated_at = now
+                await session.flush()
+                session.add(
+                    KBDocumentVersion(
+                        snapshot_id=f"SNAP-{doc_id[:20]}-v{next_ver}-{uuid.uuid4().hex[:6]}",
+                        doc_id=doc_id,
+                        version=next_ver,
+                        platform=plat,
+                        title=title,
+                        content_md=raw_md,
+                        source_url=source_url,
+                        verified_at=verified_dt,
+                        change_note="同步一手官方规则库更新快照",
+                        created_by="system",
+                        created_at=now,
+                    )
+                )
+                stats["kb_documents_updated"] += 1
+        await session.commit()
+    return stats
+
+
 async def seed_m45_defaults(kb_dir: Path | None = None) -> dict[str, int]:
-    """幂等写入 M4.5 默认动态配置、首批平台违禁词与知识库文档元数据（不覆盖已存在的商家修改）。"""
+    """幂等写入 M4.5 默认动态配置、首批平台违禁词与知识库文档元数据（不覆盖商家手动修改）。"""
     now = datetime.now()
     stats = {
         "merchant_configs_inserted": 0,
         "prohibited_words_inserted": 0,
         "kb_documents_inserted": 0,
+        "kb_documents_updated": 0,
         "orders_platform_backfilled": 0,
     }
 
@@ -129,49 +229,7 @@ async def seed_m45_defaults(kb_dir: Path | None = None) -> dict[str, int]:
                 )
             stats["prohibited_words_inserted"] = len(DEFAULT_PROHIBITED_WORD_SEEDS)
 
-        # 3. 知识库文档主表初始化（扫描 data/kb/*.md，已有文档则跳过）
-        target_kb_dir = kb_dir or settings.kb_dir
-        if target_kb_dir.exists():
-            for md_file in sorted(target_kb_dir.glob("*.md")):
-                doc_id = md_file.stem
-                if await session.get(KBDocument, doc_id) is not None:
-                    continue
-                raw_md = md_file.read_text(encoding="utf-8").strip()
-                title = _extract_md_title(raw_md, doc_id)
-                doc = KBDocument(
-                    doc_id=doc_id,
-                    platform="common",
-                    title=title,
-                    content_md=raw_md,
-                    source_url="",
-                    source_authority="商家内部SOP（初始导入）",
-                    verified_at=now,
-                    expires_days=90,
-                    verification_status="INTERNAL_SOP",
-                    version=1,
-                    updated_by="system",
-                    updated_at=now,
-                )
-                session.add(doc)
-                await session.flush()
-                session.add(
-                    KBDocumentVersion(
-                        snapshot_id=f"SNAP-{doc_id[:20]}-v1-{uuid.uuid4().hex[:6]}",
-                        doc_id=doc_id,
-                        version=1,
-                        platform="common",
-                        title=title,
-                        content_md=raw_md,
-                        source_url="",
-                        verified_at=now,
-                        change_note="M4.5 初始导入快照",
-                        created_by="system",
-                        created_at=now,
-                    )
-                )
-                stats["kb_documents_inserted"] += 1
-
-        # 4. 为老库已有的 5 笔边界演示订单回填对应平台归属（若仍是默认 taobao）
+        # 3. 为老库已有的 5 笔边界演示订单回填对应平台归属（若仍是默认 taobao）
         for order_id, target_plat in _SEED_ORDER_PLATFORM_MAP.items():
             order = await session.get(Order, order_id)
             if order is not None and order.platform == "taobao" and target_plat != "taobao":
@@ -180,6 +238,9 @@ async def seed_m45_defaults(kb_dir: Path | None = None) -> dict[str, int]:
 
         await session.commit()
 
+    kb_sync_stats = await sync_kb_files_to_db(kb_dir=kb_dir, update_existing_system_docs=True)
+    stats["kb_documents_inserted"] = kb_sync_stats["kb_documents_inserted"]
+    stats["kb_documents_updated"] = kb_sync_stats["kb_documents_updated"]
     return stats
 
 

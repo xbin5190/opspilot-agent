@@ -28,11 +28,12 @@ from app.config_center import (
     normalize_platform,
 )
 from app.db.migrate import ensure_m45_schema
-from app.db.models import AgentTrace, ApprovalRecord, Order, Product
+from app.db.models import AgentTrace, ApprovalRecord, KBDocument, Order, Product
 from app.db.session import AsyncSessionLocal
 from app.infra.redis_guard import redis_guard
 from app.llm.router import model_router
 from app.mcp_tools.server import ALLOWED_TOOLS, call_mcp_tool, get_shared_retriever
+from app.rag.chunker import compute_expiry_info
 from app.rag.qa import RAGQAService
 
 
@@ -61,7 +62,6 @@ app.add_middleware(
 
 retriever = get_shared_retriever()
 qa_service = RAGQAService(retriever=retriever)
-CHUNK_INDEX = {c.chunk_id: c for c in retriever.chunks}
 
 RATE_LIMIT_WINDOW_SEC = 60
 RATE_LIMIT_MAX_REQ = 60
@@ -250,16 +250,79 @@ async def list_demo_users(
 
 @app.get("/api/kb/chunk")
 async def get_kb_chunk(chunk_id: str = Query(..., min_length=1, description="片段 ID，例如 refund_policy#c03")):
-    """前端点击 [doc_id#cXX] 溯源徽章时返回对应知识库切片原文。"""
-    chunk = CHUNK_INDEX.get(chunk_id)
+    """前端点击 [doc_id#cXX] 溯源徽章时返回对应知识库切片原文、官方出处与核验状态。"""
+    chunk = retriever.chunk_by_id.get(chunk_id)
     if chunk is None:
         raise HTTPException(status_code=404, detail=f"未找到知识库片段 {chunk_id}")
+    exp = compute_expiry_info(chunk.verified_at, chunk.expires_days)
     return {
         "chunk_id": chunk.chunk_id,
         "doc_id": chunk.doc_id,
+        "platform": chunk.platform,
         "doc_title": chunk.doc_title,
         "section_title": chunk.section_title,
         "content": chunk.content,
+        "source_authority": chunk.source_authority,
+        "source_url": chunk.source_url,
+        "verified_at": chunk.verified_at,
+        "expires_days": chunk.expires_days,
+        "verification_status": chunk.verification_status,
+        **exp,
+    }
+
+
+@app.get("/api/kb/documents")
+async def list_kb_documents(
+    platform: str | None = Query(default=None, description="可选平台过滤（taobao/pdd/douyin/common）"),
+    reference_date: str | None = Query(default=None, description="可选参考日期 YYYY-MM-DD（用于过期提醒核验）"),
+):
+    """查询多平台知识库文档列表、官方出处、核验日期与 90 天过期黄标提醒状态。"""
+    ref_now = None
+    if reference_date:
+        try:
+            ref_now = datetime.strptime(reference_date.strip()[:10], "%Y-%m-%d")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="reference_date 格式须为 YYYY-MM-DD") from exc
+
+    plat_filter = None
+    if platform:
+        cleaned = platform.strip().lower()
+        if cleaned not in KB_PLATFORMS:
+            raise HTTPException(status_code=422, detail=f"不支持的平台: {platform}")
+        plat_filter = cleaned
+
+    async with AsyncSessionLocal() as session:
+        stmt = select(KBDocument).order_by(KBDocument.platform.asc(), KBDocument.doc_id.asc())
+        if plat_filter:
+            stmt = stmt.where(KBDocument.platform == plat_filter)
+        rows = (await session.execute(stmt)).scalars().all()
+
+    items = []
+    expired_count = 0
+    for r in rows:
+        exp = compute_expiry_info(r.verified_at, r.expires_days, now=ref_now)
+        if exp["is_expired"]:
+            expired_count += 1
+        items.append(
+            {
+                "doc_id": r.doc_id,
+                "platform": r.platform,
+                "title": r.title,
+                "source_authority": r.source_authority,
+                "source_url": r.source_url,
+                "verified_at": r.verified_at.strftime("%Y-%m-%d") if r.verified_at else "",
+                "expires_days": r.expires_days,
+                "verification_status": r.verification_status,
+                "version": r.version,
+                "updated_by": r.updated_by,
+                "updated_at": r.updated_at.isoformat(sep=" ", timespec="seconds"),
+                **exp,
+            }
+        )
+    return {
+        "count": len(items),
+        "expired_count": expired_count,
+        "items": items,
     }
 
 
@@ -267,12 +330,18 @@ async def get_kb_chunk(chunk_id: str = Query(..., min_length=1, description="片
 async def rag_query(req: RAGQueryRequest, request: Request):
     await _check_rate_limit(request)
     try:
-        res = await qa_service.answer(query=req.query, top_k=req.top_k, mode=req.mode)
+        res = await qa_service.answer(
+            query=req.query,
+            top_k=req.top_k,
+            mode=req.mode,
+            platform=req.platform,
+        )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return {
         "query": res.query,
+        "platform": req.platform or "all",
         "answer": res.answer,
         "refused": res.refused,
         "citations": res.citations,
@@ -282,7 +351,12 @@ async def rag_query(req: RAGQueryRequest, request: Request):
         "retrieved_chunks": [
             {
                 "chunk_id": item.chunk.chunk_id,
+                "platform": item.chunk.platform,
                 "section_title": item.chunk.section_title,
+                "source_authority": item.chunk.source_authority,
+                "source_url": item.chunk.source_url,
+                "verified_at": item.chunk.verified_at,
+                **compute_expiry_info(item.chunk.verified_at, item.chunk.expires_days),
                 "score": round(item.score, 4),
                 "bm25_score": round(item.bm25_score, 4),
                 "vector_score": round(item.vector_score, 4),
