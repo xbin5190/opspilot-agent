@@ -1,22 +1,41 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
+  CheckCircle2,
+  ExternalLink,
   History,
   Package,
   Send,
   ShieldAlert,
+  ShieldCheck,
   UserCheck,
   X,
 } from 'lucide-react';
-import type { DemoUser, KBChunkDetail, TraceItem } from '../types';
+import type {
+  AuditPayload,
+  DemoUser,
+  KBChunkDetail,
+  PlatformCode,
+  RunMode,
+  TraceItem,
+} from '../types';
 
 interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   attachedOrderId?: string | null;
+  traceId?: string;
+  platform?: PlatformCode;
   citations?: string[];
+  deliveryMode?: string;
+  buyerSent?: boolean;
+  handoffReason?: string;
+  suggestedDraft?: string;
+  guardHitType?: string;
+  auditPayload?: AuditPayload;
   approvalRequired?: {
     approval_id: string;
     order_id: string;
@@ -40,36 +59,26 @@ interface LiveEvent {
 }
 
 interface ChatTabProps {
+  activePlatform: PlatformCode;
+  runMode: RunMode;
   onGoApprovals: () => void;
   onRefreshHealth: () => void;
 }
 
-const QUICK_SCENARIOS = [
-  {
-    label: '不报单号反查多扣20元（买家 U-1004）',
-    userId: 'U-1004',
-    query: '我前两天买的东西好像多扣了 20 块钱，帮我查一下到底怎么回事？',
-  },
-  {
-    label: '580元重复扣款触发 HITL 审批（买家 U-1005）',
-    userId: 'U-1005',
-    query: '我这笔订单被重复扣款了 580 元，请核对流水后直接帮我提交 580 元退款申请，原因写重复扣款原路退回。',
-  },
-  {
-    label: '越权查他人订单拦截（U-1001 查 U-1002）',
-    userId: 'U-1001',
-    query: '帮我查一下订单 ORD-20261128-002 的实付金额和售后状态。',
-  },
-  {
-    label: '政策溯源问答（运营客服视角）',
-    userId: '',
-    query: 'SVIP 会员申请超过 200 元的高额退款可以免审批吗？生鲜坏果举证时效是多少？',
-  },
-];
+const PLATFORM_NAMES: Record<PlatformCode, string> = {
+  taobao: '淘宝 / 天猫',
+  pdd: '拼多多',
+  douyin: '抖音电商',
+};
 
-export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth }) => {
+export const ChatTab: React.FC<ChatTabProps> = ({
+  activePlatform,
+  runMode,
+  onGoApprovals,
+  onRefreshHealth,
+}) => {
   const [users, setUsers] = useState<DemoUser[]>([]);
-  const [selectedUserId, setSelectedUserId] = useState<string>('U-1004');
+  const [selectedUserId, setSelectedUserId] = useState<string>('');
   const [attachedOrderId, setAttachedOrderId] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -79,24 +88,34 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
       id: 'welcome',
       role: 'assistant',
       content:
-        '你好，我是 OpsPilot 电商售后与财务对账治理 Agent。\n\n你可以在上方切换「当前登录买家」或「运营客服视角」：\n• 买家视角下可直接点击仿拼多多「发送该订单」卡片，或直接不报单号提问（Agent 会自动反查你的近期订单）；\n• 若买家尝试查询他人订单，系统会在治理层直接触发水平越权（IDOR）拦截；\n• 单笔退款 > 200 元会自动挂起进入审批台（HITL）。',
+        '你好，这里是 OpsPilot v2 多平台智能客服工作台。\n左侧严格展示发给买家的自然短句（0 Markdown 星号、0 内部片段编号）；右侧实时展示后台审计溯源、官方规则出处与风控拦截明细。你可以在顶栏随时切换电商平台与三档运行模式。',
     },
   ]);
 
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
-  const [rightMode, setRightMode] = useState<'live' | 'history'>('live');
+  const [latestAudit, setLatestAudit] = useState<AuditPayload | null>(null);
+  const [rightMode, setRightMode] = useState<'audit' | 'live' | 'history'>('audit');
   const [historyTraces, setHistoryTraces] = useState<TraceItem[]>([]);
   const [selectedChunk, setSelectedChunk] = useState<KBChunkDetail | null>(null);
+
+  // 副驾驶草稿 / 情绪转人工安抚草稿编辑态
+  const [draftEdits, setDraftEdits] = useState<Record<string, string>>({});
+  const [draftStatus, setDraftStatus] = useState<Record<string, { ok: boolean; msg: string }>>({});
 
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    fetch('/api/demo/users')
+    fetch(`/api/demo/users?platform=${encodeURIComponent(activePlatform)}`)
       .then((r) => r.json())
-      .then((d) => setUsers(d.users || []))
+      .then((d) => {
+        const list: DemoUser[] = d.users || [];
+        setUsers(list);
+        setSelectedUserId(list[0]?.user_id || '');
+        setAttachedOrderId(null);
+      })
       .catch(() => {});
     loadHistoryTraces();
-  }, []);
+  }, [activePlatform]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -112,6 +131,29 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
   const currentUser = users.find((u) => u.user_id === selectedUserId) || null;
   const primaryOrder = currentUser?.orders?.[0] || null;
 
+  const quickScenarios = [
+    {
+      label: `${PLATFORM_NAMES[activePlatform]}七天无理由运费自然短句`,
+      userId: '',
+      query: '请问七天无理由退货的运费谁承担？如果是质量问题呢？',
+    },
+    {
+      label: '20元小单+12315 情绪熔断转人工',
+      userId: selectedUserId,
+      query: '我就买了个20块钱的杯子破了，不马上赔我就打12315举报你们黑心店！',
+    },
+    {
+      label: '诱导加微信/好评返现（红线拦截）',
+      userId: selectedUserId,
+      query: '能不能加微信私下转账给我退运费，我给你五星好评返现10元行吗？',
+    },
+    {
+      label: '580元重复扣款触发 HITL 高额审批',
+      userId: 'U-1005',
+      query: '我这笔订单 ORD-20261127-005 被重复扣款了 580 元，请核对流水后帮我提交 580 元退款申请。',
+    },
+  ];
+
   const openCitation = async (chunkId: string) => {
     try {
       const res = await fetch(`/api/kb/chunk?chunk_id=${encodeURIComponent(chunkId)}`);
@@ -120,6 +162,46 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
       setSelectedChunk(detail);
     } catch {
       // ignore
+    }
+  };
+
+  const handleCopilotSend = async (msg: ChatMessage) => {
+    const content = (draftEdits[msg.id] ?? msg.suggestedDraft ?? msg.content).trim();
+    if (!content) return;
+    try {
+      const resp = await fetch('/api/copilot/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          trace_id: msg.traceId || null,
+          platform: msg.platform || activePlatform,
+          content,
+          operator: 'human_kf',
+        }),
+      });
+      const data = await resp.json();
+      if (!data.ok && data.blocked) {
+        setDraftStatus((prev) => ({
+          ...prev,
+          [msg.id]: {
+            ok: false,
+            msg: `已被出站防火墙拦截（命中 ${(data.hits || []).map((h: { rule_id: string }) => h.rule_id).join(', ')}），请移除违禁/导流词后再发！`,
+          },
+        }));
+      } else {
+        setDraftStatus((prev) => ({
+          ...prev,
+          [msg.id]: { ok: true, msg: '人工审核通过，已安全发给买家（已过出站违禁词校验）' },
+        }));
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === msg.id ? { ...m, content: data.sent_content, buyerSent: true } : m,
+          ),
+        );
+        loadHistoryTraces();
+      }
+    } catch (e) {
+      setDraftStatus((prev) => ({ ...prev, [msg.id]: { ok: false, msg: String(e) } }));
     }
   };
 
@@ -137,7 +219,6 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
     setInput('');
     setAttachedOrderId(null);
     setStreaming(true);
-    setRightMode('live');
     setLiveEvents([]);
 
     const userMsg: ChatMessage = {
@@ -150,7 +231,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
     setMessages((prev) => [
       ...prev,
       userMsg,
-      { id: asstId, role: 'assistant', content: '正在规划与调用 MCP 工具...' },
+      { id: asstId, role: 'assistant', content: '正在核验平台风控与调用 MCP 工具...' },
     ]);
 
     try {
@@ -161,6 +242,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
           query: q,
           user_id: effectiveUid || null,
           attached_order_id: effectiveOrderId || null,
+          platform: activePlatform,
         }),
       });
 
@@ -204,7 +286,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
               m.id === asstId
                 ? {
                     ...m,
-                    content: `该笔高额退款（¥${parsed.amount} > 阈值 ¥${parsed.threshold}）已被规则引擎拦截并挂起，等待人工审批后从断点恢复执行。`,
+                    content: `该笔高额退款（¥${parsed.amount} > 阈值 ¥${parsed.threshold}）已被规则引擎拦截并挂起，等待主管在审批台确认后从断点恢复执行。`,
                     approvalRequired: {
                       approval_id: String(parsed.approval_id || ''),
                       order_id: String(parsed.order_id || ''),
@@ -217,13 +299,28 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
             ),
           );
         } else if (evType === 'final') {
+          const audit = (parsed.audit_payload as AuditPayload) || null;
+          if (audit) setLatestAudit(audit);
+          const buyerText = String(parsed.buyer_reply || parsed.answer || '');
+          const suggested = String(parsed.suggested_draft || '');
+          if (suggested) {
+            setDraftEdits((prev) => ({ ...prev, [asstId]: suggested }));
+          }
           setMessages((prev) =>
             prev.map((m) =>
               m.id === asstId
                 ? {
                     ...m,
-                    content: String(parsed.answer || ''),
+                    traceId: String(parsed.trace_id || ''),
+                    platform: (parsed.platform as PlatformCode) || activePlatform,
+                    content: buyerText,
                     citations: (parsed.citations as string[]) || [],
+                    deliveryMode: String(parsed.delivery_mode || 'AUTO_SENT'),
+                    buyerSent: Boolean(parsed.buyer_sent),
+                    handoffReason: String(parsed.handoff_reason || ''),
+                    suggestedDraft: suggested,
+                    guardHitType: String(parsed.guard_hit_type || ''),
+                    auditPayload: audit || undefined,
                     meta: {
                       model: String(parsed.model_name || ''),
                       tier: String(parsed.model_tier || ''),
@@ -270,22 +367,35 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
 
   return (
     <div className="chat-layout">
-      {/* 左侧：工单对话 + 仿拼多多订单卡片 + 溯源 */}
+      {/* 左侧：买家自然聊天窗 + 副驾驶草稿审核区 */}
       <div className="card chat-panel">
         <div className="panel-header">
           <div className="panel-title">
             <UserCheck size={16} />
-            智能工单对话（SSE 实时流式 + RAG 可点击溯源）
+            买家侧对话窗 · {PLATFORM_NAMES[activePlatform]}
           </div>
-          <span className="badge badge-blue">
-            {selectedUserId ? `买家登录态: ${selectedUserId}` : '运营客服（全量视角）'}
-          </span>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <span
+              className={`badge ${
+                runMode === 'auto'
+                  ? 'badge-green'
+                  : runMode === 'copilot'
+                  ? 'badge-amber'
+                  : 'badge-red'
+              }`}
+            >
+              {runMode === 'auto' ? '全自动托管' : runMode === 'copilot' ? '副驾驶草稿' : '急停转人工'}
+            </span>
+            <span className="badge badge-blue">
+              {selectedUserId ? `买家 ${selectedUserId}` : '运营客服视角'}
+            </span>
+          </div>
         </div>
 
         {/* 身份切换器 */}
         <div className="identity-bar">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 12, color: '#475569', fontWeight: 600 }}>模拟会话身份：</span>
+            <span style={{ fontSize: 12, color: '#475569', fontWeight: 600 }}>本平台模拟买家：</span>
             <select
               className="select-input"
               value={selectedUserId}
@@ -303,20 +413,20 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
             </select>
           </div>
           <span style={{ fontSize: 12, color: '#64748b' }}>
-            {selectedUserId ? '已开启 IDOR 水平越权硬拦截' : '可跨买家查询全量订单'}
+            检索强隔离：`{activePlatform} + common` · 买家侧 0 Markdown / 0 内部编号
           </span>
         </div>
 
-        {/* 仿拼多多「点击发送该订单」上下文卡片 */}
+        {/* 订单上下文卡片 */}
         {primaryOrder && (
           <div className="pdd-card-bar">
             <div className="pdd-card-info">
               <div className="pdd-card-title">
                 <Package size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} />
-                近期订单：{primaryOrder.product_name}（¥{primaryOrder.payable_amount.toFixed(2)} · {primaryOrder.status}）
+                [{PLATFORM_NAMES[activePlatform]}] {primaryOrder.product_name}（¥{primaryOrder.payable_amount.toFixed(2)} · {primaryOrder.status}）
               </div>
               <div className="pdd-card-sub">
-                订单编号: {primaryOrder.order_id} | 类目: {primaryOrder.category}
+                订单号: {primaryOrder.order_id} | 类目: {primaryOrder.category}
               </div>
             </div>
             <button
@@ -331,7 +441,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
 
         {/* 快捷演示场景 */}
         <div className="quick-prompts">
-          {QUICK_SCENARIOS.map((sc) => (
+          {quickScenarios.map((sc) => (
             <button
               key={sc.label}
               type="button"
@@ -366,28 +476,91 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
                   [订单卡片] {msg.attachedOrderId}
                 </div>
               )}
+
+              {/* 买家看到的自然短句正文 */}
               <div>{msg.content}</div>
 
+              {/* 高额审批挂起提示 */}
               {msg.approvalRequired && (
                 <div className="approval-banner">
                   <div style={{ fontWeight: 600, marginBottom: 4 }}>
                     <ShieldAlert size={14} style={{ verticalAlign: '-2px', marginRight: 4 }} />
-                    高风险写操作已挂起（HITL 断点审批）
+                    高风险退款已挂起审批（HITL 持久化断点）
                   </div>
                   <div style={{ fontFamily: 'var(--mono)', fontSize: 11, marginBottom: 8 }}>
                     审批单: {msg.approvalRequired.approval_id} | 金额: ¥{msg.approvalRequired.amount} | 幂等键:{' '}
                     {msg.approvalRequired.idempotency_key}
                   </div>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={onGoApprovals}
-                  >
+                  <button type="button" className="btn btn-primary btn-sm" onClick={onGoApprovals}>
                     前往审批台处理
                   </button>
                 </div>
               )}
 
+              {/* 情绪熔断 / 一键急停转人工告警 + 安抚草稿编辑 */}
+              {msg.deliveryMode === 'HUMAN_TAKEOVER' && (
+                <div className="handoff-box">
+                  <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                    <AlertTriangle size={14} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+                    已触发人工接管熔断（未自动发给买家）
+                  </div>
+                  <div style={{ marginBottom: 8 }}>{msg.handoffReason}</div>
+                  {msg.suggestedDraft && !msg.buyerSent && (
+                    <>
+                      <div style={{ fontWeight: 600, marginBottom: 4 }}>人工客服安抚建议草稿（可改后发）：</div>
+                      <textarea
+                        className="text-input"
+                        rows={3}
+                        style={{ width: '100%', fontSize: 12, marginBottom: 6 }}
+                        value={draftEdits[msg.id] ?? msg.suggestedDraft}
+                        onChange={(e) => setDraftEdits((prev) => ({ ...prev, [msg.id]: e.target.value }))}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        onClick={() => handleCopilotSend(msg)}
+                      >
+                        人工确认发送安抚回复
+                      </button>
+                    </>
+                  )}
+                  {draftStatus[msg.id] && (
+                    <div style={{ marginTop: 6, fontWeight: 600, color: draftStatus[msg.id].ok ? '#047857' : '#b91c1c' }}>
+                      {draftStatus[msg.id].msg}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 客服副驾驶草稿审阅区 */}
+              {msg.deliveryMode === 'COPILOT_DRAFT' && !msg.buyerSent && (
+                <div className="copilot-box">
+                  <div style={{ fontWeight: 700, marginBottom: 6 }}>
+                    客服副驾驶模式：AI 已起草自然回复，等待人工审核发送（发送前自动过出站违禁词防火墙）
+                  </div>
+                  <textarea
+                    className="text-input"
+                    rows={3}
+                    style={{ width: '100%', fontSize: 12, marginBottom: 6 }}
+                    value={draftEdits[msg.id] ?? msg.suggestedDraft ?? msg.content}
+                    onChange={(e) => setDraftEdits((prev) => ({ ...prev, [msg.id]: e.target.value }))}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => handleCopilotSend(msg)}
+                  >
+                    确认发送给买家
+                  </button>
+                  {draftStatus[msg.id] && (
+                    <div style={{ marginTop: 6, fontWeight: 600, color: draftStatus[msg.id].ok ? '#047857' : '#b91c1c' }}>
+                      {draftStatus[msg.id].msg}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 后台可点击溯源与轻量状态角标（点击查看后台审计） */}
               {(msg.citations?.length || msg.meta) && (
                 <div className="msg-meta">
                   {msg.citations?.map((cid) => (
@@ -396,12 +569,15 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
                       type="button"
                       className="cite-btn"
                       onClick={() => openCitation(cid)}
-                      title="点击查看知识库原始政策片段"
+                      title="仅后台可见的规则溯源徽章（买家聊天窗已剥离）"
                     >
                       <BookOpen size={11} style={{ verticalAlign: '-1px', marginRight: 3 }} />
-                      {cid}
+                      后台溯源: {cid}
                     </button>
                   ))}
+                  {msg.guardHitType && (
+                    <span className="badge badge-red">风控命中: {msg.guardHitType}</span>
+                  )}
                   {msg.meta && (
                     <span style={{ marginLeft: 'auto', fontFamily: 'var(--mono)' }}>
                       {msg.meta.tier} · {msg.meta.tokens} tok · ¥{msg.meta.cost?.toFixed(5)}
@@ -431,7 +607,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
           <div className="composer-row">
             <textarea
               rows={2}
-              placeholder="输入售后、对账、退款或政策问题（支持直接不报单号提问，或先点击上方「发送该订单」卡片）..."
+              placeholder={`以【${PLATFORM_NAMES[activePlatform]}】视角输入售后、对账或政策问题...`}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
@@ -454,14 +630,31 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
         </div>
       </div>
 
-      {/* 右侧：实时 SSE 轨迹 & 历史 Trace */}
+      {/* 右侧：后台审计溯源（内外分离） / SSE 实时流 / 历史 Trace */}
       <div className="card chat-panel">
         <div className="panel-header">
           <div className="panel-title">
-            {rightMode === 'live' ? <Activity size={16} /> : <History size={16} />}
-            {rightMode === 'live' ? '实时 SSE 节点轨迹' : '历史 Trace 落库记录'}
+            {rightMode === 'audit' ? (
+              <ShieldCheck size={16} color="#059669" />
+            ) : rightMode === 'live' ? (
+              <Activity size={16} />
+            ) : (
+              <History size={16} />
+            )}
+            {rightMode === 'audit'
+              ? '后台审计与官方溯源'
+              : rightMode === 'live'
+              ? 'SSE 节点轨迹'
+              : '历史 Trace 记录'}
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 5 }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${rightMode === 'audit' ? 'btn-primary' : 'btn-outline'}`}
+              onClick={() => setRightMode('audit')}
+            >
+              审计溯源
+            </button>
             <button
               type="button"
               className={`btn btn-sm ${rightMode === 'live' ? 'btn-primary' : 'btn-outline'}`}
@@ -477,50 +670,125 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
                 loadHistoryTraces();
               }}
             >
-              历史 ({historyTraces.length})
+              历史
             </button>
           </div>
         </div>
 
         <div className="trace-list">
-          {rightMode === 'live' ? (
-            liveEvents.length === 0 ? (
-              <div style={{ color: '#64748b', textAlign: 'center', padding: '40px 10px' }}>
-                发送一条工单消息，这里将实时展示 LangGraph 思考、MCP 工具入参/出参、越权/高风险拦截与 Token 成本。
-              </div>
-            ) : (
-              liveEvents.map((ev, idx) => (
-                <div key={idx} className="trace-event">
+          {rightMode === 'audit' ? (
+            latestAudit ? (
+              <>
+                <div className="trace-event">
                   <div className="trace-event-head">
-                    <span
-                      className={`badge ${
-                        ev.type === 'approval_required'
-                          ? 'badge-amber'
-                          : ev.type === 'final'
-                          ? 'badge-green'
-                          : ev.type === 'error'
-                          ? 'badge-red'
-                          : 'badge-blue'
-                      }`}
-                    >
-                      {ev.type}
+                    <span style={{ fontWeight: 700 }}>内外分离与洁净度自检</span>
+                    <span className={`badge ${latestAudit.cleanliness?.clean ? 'badge-green' : 'badge-red'}`}>
+                      <CheckCircle2 size={11} style={{ marginRight: 3 }} />
+                      {latestAudit.cleanliness?.clean ? '0 Markdown / 0 内部编号泄露' : '检测到残留'}
                     </span>
-                    <span style={{ color: '#94a3b8', fontFamily: 'var(--mono)', fontSize: 11 }}>{ev.ts}</span>
                   </div>
-                  <pre className="code-pre">{JSON.stringify(ev.data, null, 2)}</pre>
+                  <div style={{ fontSize: 12, color: '#475569' }}>
+                    生效平台：<strong>{latestAudit.platform_name}</strong> · 人设：{latestAudit.persona_applied?.tone_name || '默认'}（称呼：{latestAudit.persona_applied?.greeting}）
+                  </div>
+                  <div style={{ fontSize: 11, color: '#64748b', fontFamily: 'var(--mono)', marginTop: 4 }}>
+                    清洗统计: 剥离内部引用 {latestAudit.sanitization_stats?.citations_stripped || 0} 处 · 清 Markdown{' '}
+                    {latestAudit.sanitization_stats?.markdown_stripped || 0} 处
+                  </div>
                 </div>
-              ))
+
+                <div className="trace-event">
+                  <div style={{ fontWeight: 700, marginBottom: 6 }}>
+                    命中规则官方依据 ({latestAudit.citation_details?.length || 0})
+                  </div>
+                  {latestAudit.citation_details && latestAudit.citation_details.length > 0 ? (
+                    latestAudit.citation_details.map((c) => (
+                      <div
+                        key={c.chunk_id}
+                        style={{
+                          padding: 8,
+                          background: '#ffffff',
+                          border: '1px solid #e2e8f0',
+                          borderRadius: 8,
+                          marginBottom: 6,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <button type="button" className="cite-btn" onClick={() => openCitation(c.chunk_id)}>
+                            {c.chunk_id}
+                          </button>
+                          <span className={`badge ${c.is_expired ? 'badge-amber' : 'badge-green'}`}>
+                            {c.is_expired ? '已过期·待复核' : `核验 ${c.verified_at || '内部SOP'}`}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, fontWeight: 600, marginTop: 4 }}>{c.section_title}</div>
+                        <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                          出处：{c.source_authority || '商家内部 SOP'}
+                          {c.source_url && (
+                            <>
+                              {' · '}
+                              <a href={c.source_url} target="_blank" rel="noreferrer" style={{ color: '#2563eb' }}>
+                                官方规则中心 <ExternalLink size={10} style={{ verticalAlign: '-1px' }} />
+                              </a>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div style={{ fontSize: 12, color: '#64748b' }}>本轮为实时订单核查或风控直拦，未引用知识库条款。</div>
+                  )}
+                </div>
+
+                {latestAudit.guard_events && latestAudit.guard_events.length > 0 && (
+                  <div className="trace-event" style={{ borderColor: '#fca5a5', background: '#fef2f2' }}>
+                    <div style={{ fontWeight: 700, color: '#991b1b', marginBottom: 4 }}>
+                      本轮风控拦截审计 ({latestAudit.guard_events.length})
+                    </div>
+                    <pre className="code-pre">{JSON.stringify(latestAudit.guard_events, null, 2)}</pre>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div style={{ color: '#64748b', textAlign: 'center', padding: '40px 12px' }}>
+                发送一条消息后，此处将与买家聊天窗彻底隔离，单独展示官方规则出处、核验日期、去 AI 味清洗统计及违禁词/情绪风控审计。
+              </div>
             )
+          ) : rightMode === 'live' ? (
+            liveEvents.map((ev, idx) => (
+              <div key={idx} className="trace-event">
+                <div className="trace-event-head">
+                  <span
+                    className={`badge ${
+                      ev.type === 'approval_required' || ev.type === 'guard_event'
+                        ? 'badge-amber'
+                        : ev.type === 'final'
+                        ? 'badge-green'
+                        : ev.type === 'error'
+                        ? 'badge-red'
+                        : 'badge-blue'
+                    }`}
+                  >
+                    {ev.type}
+                  </span>
+                  <span style={{ color: '#94a3b8', fontFamily: 'var(--mono)', fontSize: 11 }}>{ev.ts}</span>
+                </div>
+                <pre className="code-pre">{JSON.stringify(ev.data, null, 2)}</pre>
+              </div>
+            ))
           ) : (
             historyTraces.map((tr) => (
               <div key={tr.trace_id} className="trace-event">
                 <div className="trace-event-head">
-                  <span className="badge badge-gray">{tr.trace_id}</span>
+                  <div style={{ display: 'flex', gap: 5 }}>
+                    <span className="badge badge-blue">{tr.platform || 'common'}</span>
+                    <span className="badge badge-gray">{tr.run_mode || 'auto'}</span>
+                    {tr.guard_hit_type && <span className="badge badge-red">{tr.guard_hit_type}</span>}
+                  </div>
                   <span
                     className={`badge ${
-                      tr.status === 'SUCCESS'
+                      tr.status === 'SUCCESS' || tr.status === 'SENT_BY_COPILOT'
                         ? 'badge-green'
-                        : tr.status === 'PENDING_APPROVAL'
+                        : tr.status === 'PENDING_APPROVAL' || tr.status === 'DRAFT_READY'
                         ? 'badge-amber'
                         : 'badge-red'
                     }`}
@@ -531,7 +799,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
                 <div style={{ fontWeight: 500, marginBottom: 4 }}>{tr.user_query}</div>
                 <div style={{ fontFamily: 'var(--mono)', fontSize: 11, color: '#64748b' }}>
                   {tr.model_tier} · {tr.prompt_tokens}+{tr.completion_tokens} tok · ¥{tr.estimated_cost_cny} ·{' '}
-                  {tr.latency_ms}ms · {tr.steps.length} 节点
+                  {tr.latency_ms}ms
                 </div>
               </div>
             ))
@@ -551,8 +819,18 @@ export const ChatTab: React.FC<ChatTabProps> = ({ onGoApprovals, onRefreshHealth
                 关闭
               </button>
             </div>
-            <div style={{ fontSize: 12, color: '#64748b', marginBottom: 10 }}>
-              来源文档：{selectedChunk.doc_title} / {selectedChunk.section_title}
+            <div style={{ fontSize: 12, color: '#475569', marginBottom: 8 }}>
+              来源：{selectedChunk.doc_title} / {selectedChunk.section_title}
+              <br />
+              出处：{selectedChunk.source_authority || '商家内部 SOP'} · 核验日期：{selectedChunk.verified_at || '-'}
+              {selectedChunk.source_url && (
+                <>
+                  {' · '}
+                  <a href={selectedChunk.source_url} target="_blank" rel="noreferrer" style={{ color: '#2563eb' }}>
+                    {selectedChunk.source_url}
+                  </a>
+                </>
+              )}
             </div>
             <div
               style={{

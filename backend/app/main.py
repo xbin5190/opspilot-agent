@@ -29,12 +29,18 @@ from app.config_center import (
     normalize_platform,
 )
 from app.db.migrate import ensure_m45_schema
-from app.db.models import AgentTrace, ApprovalRecord, KBDocument, Order, Product
+from app.db.models import AgentTrace, ApprovalRecord, KBDocument, Order, Product, ProhibitedWordRule
 from app.db.session import AsyncSessionLocal
 from app.infra.redis_guard import redis_guard
 from app.llm.router import model_router
 from app.mcp_tools.server import ALLOWED_TOOLS, call_mcp_tool, get_shared_retriever
 from app.rag.chunker import compute_expiry_info
+from app.rag.kb_manager import (
+    get_kb_document_detail,
+    reload_kb_index_from_db,
+    rollback_kb_document_and_reload,
+    upsert_kb_document_and_reload,
+)
 from app.rag.qa import RAGQAService
 
 
@@ -42,6 +48,7 @@ from app.rag.qa import RAGQAService
 async def lifespan(_app: FastAPI):
     await ensure_m45_schema()
     await merchant_config_center.load_from_db()
+    await reload_kb_index_from_db(retriever)
     await init_graph_checkpointer()
     await redis_guard.init()
     try:
@@ -147,6 +154,24 @@ class CopilotSendRequest(BaseModel):
     platform: str | None = Field(default=None, description="店铺平台（taobao/pdd/douyin）")
     content: str = Field(..., min_length=1, description="人工客服审核/修改后拟发给买家的文本")
     operator: str = Field(default="human_agent", max_length=64, description="审核发送人")
+
+
+class KBDocumentSaveRequest(BaseModel):
+    platform: str = Field(default="common", description="taobao / pdd / douyin / common")
+    title: str | None = Field(default=None, max_length=200)
+    content_md: str = Field(..., min_length=5, description="Markdown 规则正文")
+    source_authority: str = Field(default="商家在线维护", max_length=128)
+    source_url: str = Field(default="", max_length=512)
+    verified_at: str | None = Field(default=None, description="YYYY-MM-DD")
+    expires_days: int = Field(default=90, ge=1, le=3650)
+    verification_status: str | None = Field(default=None, max_length=32)
+    change_note: str = Field(default="在线编辑热更新", max_length=256)
+    updated_by: str = Field(default="merchant_admin", max_length=64)
+
+
+class KBDocumentRollbackRequest(BaseModel):
+    target_version: int | None = Field(default=None, ge=1, description="指定目标版本号，留空则回滚至上一版")
+    operator: str = Field(default="merchant_admin", max_length=64)
 
 
 def _sse_event(event_type: str, data: dict[str, Any]) -> str:
@@ -332,6 +357,132 @@ async def list_kb_documents(
         "count": len(items),
         "expired_count": expired_count,
         "items": items,
+    }
+
+
+@app.get("/api/kb/documents/{doc_id}")
+async def get_kb_document(doc_id: str):
+    detail = await get_kb_document_detail(doc_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"未找到知识库文档 {doc_id}")
+    return detail
+
+
+@app.put("/api/kb/documents/{doc_id}")
+async def save_kb_document(doc_id: str, req: KBDocumentSaveRequest):
+    """在线编辑/新建知识库文档并自动留存版本快照 + 秒级重建 BM25/pgvector 检索索引（免重启生效）。"""
+    try:
+        return await upsert_kb_document_and_reload(retriever, doc_id=doc_id, payload=req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/kb/documents/{doc_id}/rollback")
+async def rollback_kb_document(doc_id: str, req: KBDocumentRollbackRequest):
+    """一键回滚知识库文档至上一版本（或指定快照版本）并热更新索引。"""
+    try:
+        return await rollback_kb_document_and_reload(
+            retriever,
+            doc_id=doc_id,
+            target_version=req.target_version,
+            operator=req.operator,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/analytics/roi")
+async def get_roi_report():
+    """老板视角 ROI 拦截战报：全部核心数字实时聚合自数据库真实记录（绝无静态假数据）。"""
+    async with AsyncSessionLocal() as session:
+        traces = (await session.execute(select(AgentTrace))).scalars().all()
+        approvals = (await session.execute(select(ApprovalRecord))).scalars().all()
+        kb_docs = (await session.execute(select(KBDocument))).scalars().all()
+        pw_count = int(await session.scalar(select(func.count()).select_from(ProhibitedWordRule)) or 0)
+
+    total_sessions = len(traces)
+    auto_resolved = sum(1 for t in traces if t.status == "SUCCESS")
+    copilot_assisted = sum(1 for t in traces if t.status in ("DRAFT_READY", "SENT_BY_COPILOT"))
+    prohibited_blocks = sum(
+        1 for t in traces if t.guard_hit_type in ("PROHIBITED_WORD_INPUT", "PROHIBITED_WORD_OUTPUT")
+    )
+    emotion_handoffs = sum(1 for t in traces if t.guard_hit_type == "EMOTION_ESCALATION")
+    idor_blocks = sum(1 for t in traces if t.guard_hit_type == "IDOR_BLOCKED")
+    emergency_stops = sum(1 for t in traces if t.guard_hit_type == "EMERGENCY_STOP")
+    total_ai_cost = round(sum(float(t.estimated_cost_cny or 0.0) for t in traces), 4)
+    avg_latency_ms = int(sum(int(t.latency_ms or 0) for t in traces) / total_sessions) if total_sessions else 0
+
+    # 高危退款拦截资金明细（来自 approval_records 真实记录）
+    high_risk_count = len(approvals)
+    high_risk_total_amount = round(sum(float(a.amount or 0.0) for a in approvals), 2)
+    high_risk_rejected_amount = round(
+        sum(float(a.amount or 0.0) for a in approvals if a.status == "REJECTED"), 2
+    )
+    high_risk_pending_amount = round(
+        sum(float(a.amount or 0.0) for a in approvals if a.status == "PENDING"), 2
+    )
+    high_risk_approved_amount = round(
+        sum(float(a.amount or 0.0) for a in approvals if a.status == "APPROVED"), 2
+    )
+
+    # 人工工时节省透明估算：自动闭环按 4 分钟/单、副驾驶按 2 分钟/单，电商客服均薪 ¥30/小时（¥0.50/分钟）
+    saved_minutes = auto_resolved * 4 + copilot_assisted * 2
+    saved_hours = round(saved_minutes / 60.0, 2)
+    estimated_labor_saved_cny = round(saved_minutes * 0.5, 2)
+    auto_rate_pct = round((auto_resolved / total_sessions) * 100, 1) if total_sessions else 0.0
+
+    # 分平台聚合
+    by_platform: dict[str, dict[str, Any]] = {}
+    for p in KB_PLATFORMS:
+        p_traces = [t for t in traces if (t.platform or "common") == p]
+        p_approvals = [a for a in approvals if (a.platform or "taobao") == p]
+        by_platform[p] = {
+            "platform": p,
+            "sessions": len(p_traces),
+            "auto_resolved": sum(1 for t in p_traces if t.status == "SUCCESS"),
+            "guard_blocks": sum(1 for t in p_traces if bool(t.guard_hit_type)),
+            "high_risk_amount_cny": round(sum(float(a.amount or 0.0) for a in p_approvals), 2),
+        }
+
+    # 知识库合规健康度
+    verified_docs = sum(1 for d in kb_docs if d.verification_status == "VERIFIED")
+    expired_docs = sum(1 for d in kb_docs if compute_expiry_info(d.verified_at, d.expires_days)["is_expired"])
+
+    return {
+        "generated_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "database_backend": "postgresql" if settings.is_postgres else "sqlite",
+        "overview": {
+            "total_sessions": total_sessions,
+            "auto_resolved_count": auto_resolved,
+            "auto_resolve_rate_pct": auto_rate_pct,
+            "copilot_assisted_count": copilot_assisted,
+            "high_risk_refund_count": high_risk_count,
+            "high_risk_refund_blocked_cny": high_risk_total_amount,
+            "high_risk_rejected_saved_cny": high_risk_rejected_amount,
+            "high_risk_pending_cny": high_risk_pending_amount,
+            "high_risk_approved_cny": high_risk_approved_amount,
+            "prohibited_word_blocks": prohibited_blocks,
+            "emotion_escalation_handoffs": emotion_handoffs,
+            "idor_blocks": idor_blocks,
+            "emergency_stop_handoffs": emergency_stops,
+            "total_risk_interceptions": high_risk_count + prohibited_blocks + emotion_handoffs + idor_blocks,
+            "total_ai_cost_cny": total_ai_cost,
+            "avg_latency_ms": avg_latency_ms,
+            "estimated_saved_minutes": saved_minutes,
+            "estimated_saved_hours": saved_hours,
+            "estimated_labor_saved_cny": estimated_labor_saved_cny,
+            "labor_formula_note": "自动闭环按 4 分钟/单、副驾驶按 2 分钟/单，按客服均薪 ¥30/小时（¥0.50/分钟）估算",
+        },
+        "by_platform": list(by_platform.values()),
+        "compliance_health": {
+            "kb_doc_count": len(kb_docs),
+            "kb_chunk_count": len(retriever.chunks),
+            "verified_official_docs": verified_docs,
+            "expired_docs_count": expired_docs,
+            "prohibited_word_rules_count": pw_count,
+        },
     }
 
 

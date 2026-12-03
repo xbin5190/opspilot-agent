@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/approvalstab.tsx","./src/components/chattab.tsx","./src/components/evaltab.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/components/approvalstab.tsx","./src/components/chattab.tsx","./src/components/evaltab.tsx","./src/components/merchantconfigtab.tsx","./src/components/roitab.tsx"],"version":"5.9.3"}
