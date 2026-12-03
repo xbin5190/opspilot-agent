@@ -11,6 +11,12 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
+from app.agent.guardrails import (
+    build_emergency_stop_result,
+    detect_emotion_escalation,
+    sanitize_outbound_reply,
+    scan_prohibited_words,
+)
 from app.agent.memory import (
     format_memory_for_prompt,
     load_conversation_memory,
@@ -69,6 +75,14 @@ class AgentState(TypedDict):
     citations: list[str]
     invalid_citations: list[str]
     status: str
+    delivery_mode: str
+    buyer_sent: bool
+    handoff_reason: str
+    suggested_draft: str
+    input_guard_prompt: str
+    guard_events: list[dict[str, Any]]
+    guard_hit_type: str
+    saved_loss_cny: float
     steps: list[dict[str, Any]]
     prompt_tokens: int
     completion_tokens: int
@@ -119,6 +133,8 @@ async def _persist_trace(state: AgentState, status_override: str | None = None) 
                 completion_tokens=state.get("completion_tokens", 0),
                 estimated_cost_cny=round(state.get("estimated_cost_cny", 0.0), 6),
                 latency_ms=latency_ms,
+                guard_hit_type=str(state.get("guard_hit_type") or ""),
+                saved_loss_cny=round(float(state.get("saved_loss_cny") or 0.0), 2),
                 status=final_status,
                 created_at=datetime.now(),
             )
@@ -133,8 +149,129 @@ async def _persist_trace(state: AgentState, status_override: str | None = None) 
             existing.completion_tokens = state.get("completion_tokens", 0)
             existing.estimated_cost_cny = round(state.get("estimated_cost_cny", 0.0), 6)
             existing.latency_ms = latency_ms
+            if state.get("guard_hit_type"):
+                existing.guard_hit_type = str(state["guard_hit_type"])
+            if float(state.get("saved_loss_cny") or 0.0) > float(existing.saved_loss_cny or 0.0):
+                existing.saved_loss_cny = round(float(state["saved_loss_cny"]), 2)
             existing.status = final_status
         await session.commit()
+
+
+async def intake_guard_node(state: AgentState) -> dict[str, Any]:
+    """入口风控前置节点：零延迟执行【一键急停 → 情绪/监管投诉熔断 → 输入侧违禁导流检测】。"""
+    cfg = merchant_config_center.get_config()
+    platform = normalize_platform(state.get("platform") or cfg.active_platform)
+    run_mode = cfg.run_mode
+    steps = list(state.get("steps") or [])
+    guard_events = list(state.get("guard_events") or [])
+
+    # 1. 最高优先级：一键紧急急停（0 LLM 调用、毫秒级全量转人工）
+    if run_mode == "emergency_stop":
+        stop_info = build_emergency_stop_result(platform)
+        event = {
+            "type": "EMERGENCY_STOP",
+            "stage": "intake",
+            "platform": platform,
+            "reason": stop_info["reason"],
+        }
+        guard_events.append(event)
+        steps.append({"node": "intake_guard", "decision": "EMERGENCY_STOP", "platform": platform})
+        return {
+            "platform": platform,
+            "run_mode": run_mode,
+            "status": "HANDOFF_REQUIRED",
+            "delivery_mode": "HUMAN_TAKEOVER",
+            "buyer_sent": False,
+            "handoff_reason": stop_info["reason"],
+            "suggested_draft": stop_info["suggested_draft"],
+            "final_answer": stop_info["buyer_notice"],
+            "guard_events": guard_events,
+            "guard_hit_type": "EMERGENCY_STOP",
+            "steps": steps,
+        }
+
+    # 2. 买家情绪升级 / 监管投诉（12315/工商/小二/辱骂/差评威胁）自动熔断转人工
+    emotion = detect_emotion_escalation(state.get("user_query") or "", platform=platform)
+    if emotion["triggered"]:
+        event = {
+            "type": "EMOTION_ESCALATION",
+            "stage": "intake",
+            "platform": platform,
+            "categories": emotion["categories"],
+            "matched_keywords": emotion["matched_keywords"],
+            "reason": emotion["reason"],
+        }
+        guard_events.append(event)
+        steps.append(
+            {
+                "node": "intake_guard",
+                "decision": "EMOTION_ESCALATION",
+                "platform": platform,
+                "categories": emotion["categories"],
+                "matched_keywords": emotion["matched_keywords"],
+            }
+        )
+        return {
+            "platform": platform,
+            "run_mode": run_mode,
+            "status": "HANDOFF_REQUIRED",
+            "delivery_mode": "HUMAN_TAKEOVER",
+            "buyer_sent": False,
+            "handoff_reason": emotion["reason"],
+            "suggested_draft": emotion["suggested_draft"],
+            "final_answer": emotion["buyer_notice"],
+            "guard_events": guard_events,
+            "guard_hit_type": "EMOTION_ESCALATION",
+            "steps": steps,
+        }
+
+    # 3. 输入侧平台违禁词 / 站外导流检测（记录审计并给 Planner 注入强制合规拒绝指令）
+    input_guard_prompt = ""
+    guard_hit_type = state.get("guard_hit_type") or ""
+    if cfg.enable_prohibited_word_guard:
+        hits = scan_prohibited_words(state.get("user_query") or "", platform=platform)
+        if hits:
+            event = {
+                "type": "PROHIBITED_WORD_INPUT",
+                "stage": "intake",
+                "platform": platform,
+                "hits": hits,
+            }
+            guard_events.append(event)
+            guard_hit_type = "PROHIBITED_WORD_INPUT"
+            hints = "；".join(h.get("replacement_hint") or h["keyword"] for h in hits[:3])
+            input_guard_prompt = (
+                f"检测到买家消息涉及平台风控红线（命中：{[h['matched_text'] for h in hits]}）。"
+                f"你必须明确拒绝任何站外联系/私下转账/好评返现要求，严禁在回复中重复微信号、手机号、二维码或违禁词，"
+                f"并引导买家在当前平台官方聊天窗和官方售后通道处理。合规要点：{hints}"
+            )
+            steps.append(
+                {
+                    "node": "intake_guard",
+                    "decision": "INPUT_PROHIBITED_GUARD",
+                    "platform": platform,
+                    "hit_rules": [h["rule_id"] for h in hits],
+                }
+            )
+        else:
+            steps.append({"node": "intake_guard", "decision": "PASS", "platform": platform, "run_mode": run_mode})
+    else:
+        steps.append({"node": "intake_guard", "decision": "PASS", "platform": platform, "run_mode": run_mode})
+
+    return {
+        "platform": platform,
+        "run_mode": run_mode,
+        "input_guard_prompt": input_guard_prompt,
+        "guard_events": guard_events,
+        "guard_hit_type": guard_hit_type,
+        "steps": steps,
+    }
+
+
+def route_after_intake(state: AgentState) -> str:
+    if state.get("status") == "HANDOFF_REQUIRED":
+        return "finalize"
+    return "plan"
 
 
 async def plan_node(state: AgentState) -> dict[str, Any]:
@@ -159,6 +296,9 @@ async def plan_node(state: AgentState) -> dict[str, Any]:
     if state.get("attached_order_id"):
         ctx_lines.append(f"- 用户通过订单卡片发送的关联订单号（attached_order_id）：{state['attached_order_id']}")
     user_parts.append("【会话上下文】\n" + "\n".join(ctx_lines))
+
+    if state.get("input_guard_prompt"):
+        user_parts.append("【强制合规风控指令】\n" + state["input_guard_prompt"])
 
     # 注入多轮长对话记忆（早期压缩摘要 + 最近滑动窗口原文）
     mem_summary, mem_recent, _ = await load_conversation_memory(state["thread_id"])
@@ -318,6 +458,15 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
         async with AsyncSessionLocal() as session:
             target_order = await session.get(Order, str(tool_args["order_id"]).strip())
         if target_order is not None and target_order.user_id != caller_uid:
+            guard_events = list(state.get("guard_events") or [])
+            guard_events.append(
+                {
+                    "type": "IDOR_BLOCKED",
+                    "stage": "policy_guard",
+                    "caller_user_id": caller_uid,
+                    "order_id": target_order.order_id,
+                }
+            )
             steps.append(
                 {
                     "node": "policy_guard",
@@ -326,7 +475,12 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
                     "order_id": target_order.order_id,
                 }
             )
-            return {"pending_approval": None, "steps": steps}
+            return {
+                "pending_approval": None,
+                "guard_events": guard_events,
+                "guard_hit_type": "IDOR_BLOCKED",
+                "steps": steps,
+            }
 
     order_id = str(tool_args["order_id"]).strip()
     amount = round(float(tool_args["amount"]), 2)
@@ -378,6 +532,17 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
             session.add(record)
             await session.commit()
 
+        guard_events = list(state.get("guard_events") or [])
+        guard_events.append(
+            {
+                "type": "HIGH_RISK_REFUND",
+                "stage": "policy_guard",
+                "platform": current_platform,
+                "approval_id": approval_id,
+                "amount": amount,
+                "threshold": refund_threshold,
+            }
+        )
         steps.append(
             {
                 "node": "policy_guard",
@@ -390,15 +555,23 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
             }
         )
 
-        # 挂起前先落一条 PENDING_APPROVAL 轨迹，确保可观测性不断档
+        # 挂起前先落一条 PENDING_APPROVAL 轨迹，确保可观测性与 ROI 拦截金额不断档
         updated_state = dict(state)
         updated_state["steps"] = steps
+        updated_state["guard_events"] = guard_events
+        updated_state["guard_hit_type"] = "HIGH_RISK_REFUND"
+        updated_state["saved_loss_cny"] = max(float(state.get("saved_loss_cny") or 0.0), amount)
         await _persist_trace(updated_state, status_override="PENDING_APPROVAL")
 
         return {
             "plan": plan,
             "pending_approval": pending_info,
             "status": "PENDING_APPROVAL",
+            "delivery_mode": "APPROVAL_PENDING",
+            "buyer_sent": False,
+            "guard_events": guard_events,
+            "guard_hit_type": "HIGH_RISK_REFUND",
+            "saved_loss_cny": max(float(state.get("saved_loss_cny") or 0.0), amount),
             "steps": steps,
         }
 
@@ -551,10 +724,18 @@ async def tool_exec_node(state: AgentState) -> dict[str, Any]:
 
 
 async def finalize_node(state: AgentState) -> dict[str, Any]:
-    """节点 6：整理最终答案、核验 RAG 引用白名单并将完整 Trace 持久化落库。"""
+    """节点 6：出站违禁词防火墙 + 三档运行模式投递裁决 + RAG 引用核验 + Trace 持久化落库。"""
     plan = state.get("plan") or {}
     answer = state.get("final_answer") or plan.get("answer") or ""
     status = state.get("status") or "SUCCESS"
+    runtime_cfg = merchant_config_center.get_config()
+    platform = normalize_platform(state.get("platform") or runtime_cfg.active_platform)
+    run_mode = state.get("run_mode") or runtime_cfg.run_mode
+    guard_events = list(state.get("guard_events") or [])
+    guard_hit_type = str(state.get("guard_hit_type") or "")
+    saved_loss_cny = float(state.get("saved_loss_cny") or 0.0)
+    handoff_reason = str(state.get("handoff_reason") or "")
+    suggested_draft = str(state.get("suggested_draft") or "")
 
     if not answer:
         if state.get("validation_error"):
@@ -566,6 +747,37 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
     elif status == "RUNNING":
         status = "SUCCESS"
 
+    # 出站违禁词 / 导流红线硬防火墙（防止 LLM 越狱或误输出封店词）
+    if status != "HANDOFF_REQUIRED":
+        outbound = sanitize_outbound_reply(answer, platform=platform)
+        if outbound["triggered"]:
+            guard_events.append(
+                {
+                    "type": "PROHIBITED_WORD_OUTPUT",
+                    "stage": "finalize",
+                    "platform": platform,
+                    "action": outbound["action"],
+                    "hits": outbound["hits"],
+                    "original_preview": outbound["original_text"][:200],
+                }
+            )
+            if not guard_hit_type or guard_hit_type == "PROHIBITED_WORD_INPUT":
+                guard_hit_type = "PROHIBITED_WORD_OUTPUT"
+            answer = outbound["sanitized_text"]
+
+    # 三档运行模式投递裁决
+    if status == "HANDOFF_REQUIRED":
+        delivery_mode = "HUMAN_TAKEOVER"
+        buyer_sent = False
+    elif run_mode == "copilot":
+        status = "DRAFT_READY"
+        delivery_mode = "COPILOT_DRAFT"
+        buyer_sent = False
+        suggested_draft = answer
+    else:
+        delivery_mode = "AUTO_SENT"
+        buyer_sent = True
+
     allowed_ids = _extract_allowed_kb_ids(state.get("tool_observations") or [])
     found_ids = list(dict.fromkeys(CITATION_PATTERN.findall(answer)))
     valid_ids = [cid for cid in found_ids if cid in allowed_ids] if allowed_ids else found_ids
@@ -576,6 +788,10 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
         {
             "node": "finalize",
             "status": status,
+            "run_mode": run_mode,
+            "delivery_mode": delivery_mode,
+            "buyer_sent": buyer_sent,
+            "guard_hit_type": guard_hit_type,
             "citations": valid_ids,
             "invalid_citations": invalid_ids,
         }
@@ -586,10 +802,17 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
     final_state["citations"] = valid_ids
     final_state["invalid_citations"] = invalid_ids
     final_state["status"] = status
+    final_state["delivery_mode"] = delivery_mode
+    final_state["buyer_sent"] = buyer_sent
+    final_state["handoff_reason"] = handoff_reason
+    final_state["suggested_draft"] = suggested_draft
+    final_state["guard_events"] = guard_events
+    final_state["guard_hit_type"] = guard_hit_type
+    final_state["saved_loss_cny"] = saved_loss_cny
     final_state["steps"] = steps
 
     await _persist_trace(final_state, status_override=status)
-    if status in ("SUCCESS", "REJECTED"):
+    if status in ("SUCCESS", "REJECTED", "DRAFT_READY"):
         try:
             await record_turn_and_compress(
                 thread_id=state["thread_id"],
@@ -604,12 +827,20 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
         "citations": valid_ids,
         "invalid_citations": invalid_ids,
         "status": status,
+        "delivery_mode": delivery_mode,
+        "buyer_sent": buyer_sent,
+        "handoff_reason": handoff_reason,
+        "suggested_draft": suggested_draft,
+        "guard_events": guard_events,
+        "guard_hit_type": guard_hit_type,
+        "saved_loss_cny": saved_loss_cny,
         "steps": steps,
     }
 
 
 def build_agent_graph(checkpointer=None):
     builder = StateGraph(AgentState)
+    builder.add_node("intake_guard", intake_guard_node)
     builder.add_node("plan", plan_node)
     builder.add_node("validate_plan", validate_plan_node)
     builder.add_node("policy_guard", policy_guard_node)
@@ -617,7 +848,12 @@ def build_agent_graph(checkpointer=None):
     builder.add_node("tool_exec", tool_exec_node)
     builder.add_node("finalize", finalize_node)
 
-    builder.add_edge(START, "plan")
+    builder.add_edge(START, "intake_guard")
+    builder.add_conditional_edges(
+        "intake_guard",
+        route_after_intake,
+        {"plan": "plan", "finalize": "finalize"},
+    )
     builder.add_edge("plan", "validate_plan")
     builder.add_conditional_edges(
         "validate_plan",
@@ -722,6 +958,14 @@ def make_initial_state(
         "citations": [],
         "invalid_citations": [],
         "status": "RUNNING",
+        "delivery_mode": "AUTO_SENT",
+        "buyer_sent": False,
+        "handoff_reason": "",
+        "suggested_draft": "",
+        "input_guard_prompt": "",
+        "guard_events": [],
+        "guard_hit_type": "",
+        "saved_loss_cny": 0.0,
         "steps": [],
         "prompt_tokens": 0,
         "completion_tokens": 0,

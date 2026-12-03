@@ -18,6 +18,7 @@ from app.agent.graph import (
     make_initial_state,
     resume_agent_after_approval,
 )
+from app.agent.guardrails import sanitize_outbound_reply
 from app.agent.schemas import ApprovalDecisionRequest
 from app.config import PROJECT_ROOT, settings
 from app.config_center import (
@@ -138,6 +139,14 @@ class ProhibitedWordUpsertRequest(BaseModel):
     severity: str = Field(default="BLOCK", pattern="^(BLOCK|REWRITE|WARN)$")
     replacement_hint: str = Field(default="", max_length=256)
     enabled: bool = True
+
+
+class CopilotSendRequest(BaseModel):
+    trace_id: str | None = Field(default=None, description="关联的 AgentTrace ID")
+    thread_id: str | None = Field(default=None, description="会话线程 ID")
+    platform: str | None = Field(default=None, description="店铺平台（taobao/pdd/douyin）")
+    content: str = Field(..., min_length=1, description="人工客服审核/修改后拟发给买家的文本")
+    operator: str = Field(default="human_agent", max_length=64, description="审核发送人")
 
 
 def _sse_event(event_type: str, data: dict[str, Any]) -> str:
@@ -411,7 +420,22 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                     if not isinstance(node_out, dict):
                         continue
 
-                    if node_name == "validate_plan":
+                    if node_name == "intake_guard":
+                        g_events = node_out.get("guard_events") or []
+                        if g_events:
+                            yield _sse_event(
+                                "guard_event",
+                                {
+                                    "platform": node_out.get("platform"),
+                                    "run_mode": node_out.get("run_mode"),
+                                    "guard_hit_type": node_out.get("guard_hit_type"),
+                                    "handoff_reason": node_out.get("handoff_reason", ""),
+                                    "suggested_draft": node_out.get("suggested_draft", ""),
+                                    "events": g_events,
+                                },
+                            )
+
+                    elif node_name == "validate_plan":
                         if node_out.get("validation_error"):
                             yield _sse_event(
                                 "thought",
@@ -465,7 +489,16 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                             {
                                 "thread_id": thread_id,
                                 "trace_id": initial_state["trace_id"],
+                                "platform": vals.get("platform", initial_state["platform"]),
+                                "run_mode": vals.get("run_mode", initial_state["run_mode"]),
                                 "status": node_out.get("status"),
+                                "delivery_mode": node_out.get("delivery_mode", "AUTO_SENT"),
+                                "buyer_sent": bool(node_out.get("buyer_sent", True)),
+                                "handoff_reason": node_out.get("handoff_reason", ""),
+                                "suggested_draft": node_out.get("suggested_draft", ""),
+                                "guard_hit_type": node_out.get("guard_hit_type", ""),
+                                "guard_events": node_out.get("guard_events", []),
+                                "saved_loss_cny": node_out.get("saved_loss_cny", 0.0),
                                 "answer": node_out.get("final_answer"),
                                 "citations": node_out.get("citations", []),
                                 "invalid_citations": node_out.get("invalid_citations", []),
@@ -484,6 +517,51 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/copilot/send")
+async def copilot_send_reply(req: CopilotSendRequest):
+    """客服副驾驶/人工接管确认发送接口：人工编辑草稿后发送前同样强制经过出站违禁词防火墙。"""
+    plat = normalize_platform(req.platform or merchant_config_center.get_config().active_platform)
+    outbound = sanitize_outbound_reply(req.content.strip(), platform=plat)
+    if outbound["triggered"] and outbound["action"] == "BLOCK_AND_REPLACE":
+        return {
+            "ok": False,
+            "blocked": True,
+            "platform": plat,
+            "hits": outbound["hits"],
+            "safe_suggestion": outbound["sanitized_text"],
+            "message": "草稿命中平台违禁/导流红线，已被出站防火墙拦截，请修改后再发送。",
+        }
+
+    sent_text = outbound["sanitized_text"]
+    if req.trace_id:
+        async with AsyncSessionLocal() as session:
+            trace = await session.get(AgentTrace, req.trace_id)
+            if trace is not None:
+                steps = json.loads(trace.steps_json or "[]")
+                steps.append(
+                    {
+                        "node": "copilot_send",
+                        "operator": req.operator,
+                        "platform": plat,
+                        "rewritten": outbound["triggered"],
+                        "sent_preview": sent_text[:160],
+                    }
+                )
+                trace.steps_json = json.dumps(steps, ensure_ascii=False)
+                trace.status = "SENT_BY_COPILOT"
+                await session.commit()
+
+    return {
+        "ok": True,
+        "blocked": False,
+        "platform": plat,
+        "operator": req.operator,
+        "rewritten": outbound["triggered"],
+        "hits": outbound["hits"],
+        "sent_content": sent_text,
+    }
 
 
 @app.get("/api/approvals")
@@ -645,6 +723,8 @@ async def list_traces(limit: int = Query(default=20, ge=1, le=100)):
                 {
                     "trace_id": r.trace_id,
                     "session_id": r.session_id,
+                    "platform": r.platform,
+                    "run_mode": r.run_mode,
                     "user_query": r.user_query,
                     "model_tier": r.model_tier,
                     "model_name": r.model_name,
@@ -652,6 +732,8 @@ async def list_traces(limit: int = Query(default=20, ge=1, le=100)):
                     "completion_tokens": r.completion_tokens,
                     "estimated_cost_cny": r.estimated_cost_cny,
                     "latency_ms": r.latency_ms,
+                    "guard_hit_type": r.guard_hit_type,
+                    "saved_loss_cny": r.saved_loss_cny,
                     "status": r.status,
                     "steps": json.loads(r.steps_json),
                     "created_at": r.created_at.isoformat(sep=" "),
@@ -670,6 +752,8 @@ async def get_trace(trace_id: str):
         return {
             "trace_id": row.trace_id,
             "session_id": row.session_id,
+            "platform": row.platform,
+            "run_mode": row.run_mode,
             "user_query": row.user_query,
             "model_tier": row.model_tier,
             "model_name": row.model_name,
@@ -677,6 +761,8 @@ async def get_trace(trace_id: str):
             "completion_tokens": row.completion_tokens,
             "estimated_cost_cny": row.estimated_cost_cny,
             "latency_ms": row.latency_ms,
+            "guard_hit_type": row.guard_hit_type,
+            "saved_loss_cny": row.saved_loss_cny,
             "status": row.status,
             "steps": json.loads(row.steps_json),
             "created_at": row.created_at.isoformat(sep=" "),

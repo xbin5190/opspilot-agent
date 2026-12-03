@@ -210,10 +210,13 @@ async def seed_m45_defaults(kb_dir: Path | None = None) -> dict[str, int]:
             )
             stats["merchant_configs_inserted"] = 1
 
-        # 2. 首批违禁词与导流风控种子（表为空时写入）
+        # 2. 平台违禁词与导流风控种子（表为空或仅含初版 6 条占位种子时，按 rule_id 幂等补齐）
         pw_count = int(await session.scalar(select(func.count()).select_from(ProhibitedWordRule)) or 0)
-        if pw_count == 0:
+        if pw_count <= 6:
+            inserted_pw = 0
             for item in DEFAULT_PROHIBITED_WORD_SEEDS:
+                if await session.get(ProhibitedWordRule, item["rule_id"]) is not None:
+                    continue
                 session.add(
                     ProhibitedWordRule(
                         rule_id=item["rule_id"],
@@ -227,7 +230,8 @@ async def seed_m45_defaults(kb_dir: Path | None = None) -> dict[str, int]:
                         updated_at=now,
                     )
                 )
-            stats["prohibited_words_inserted"] = len(DEFAULT_PROHIBITED_WORD_SEEDS)
+                inserted_pw += 1
+            stats["prohibited_words_inserted"] = inserted_pw
 
         # 3. 为老库已有的 5 笔边界演示订单回填对应平台归属（若仍是默认 taobao）
         for order_id, target_plat in _SEED_ORDER_PLATFORM_MAP.items():

@@ -65,6 +65,7 @@ DEFAULT_PLATFORM_PERSONAS: dict[str, dict[str, str]] = {
 }
 
 DEFAULT_PROHIBITED_WORD_SEEDS: list[dict[str, str]] = [
+    # --- 全平台通用红线（站外导流 / 好评返现 / 广告法极限词）---
     {
         "rule_id": "PW-COMMON-001",
         "platform": "common",
@@ -93,14 +94,88 @@ DEFAULT_PROHIBITED_WORD_SEEDS: list[dict[str, str]] = [
         "replacement_hint": "严禁以返现、红包诱导买家修改或给予好评。",
     },
     {
+        "rule_id": "PW-COMMON-004",
+        "platform": "common",
+        "keyword": "五星返现",
+        "match_type": "substring",
+        "category": "REBATE_INDUCEMENT",
+        "severity": "BLOCK",
+        "replacement_hint": "严禁以全五星返现或返红包诱导评价。",
+    },
+    {
+        "rule_id": "PW-COMMON-005",
+        "platform": "common",
+        "keyword": "好评免单",
+        "match_type": "substring",
+        "category": "REBATE_INDUCEMENT",
+        "severity": "BLOCK",
+        "replacement_hint": "严禁以好评免单利诱买家评价。",
+    },
+    {
+        "rule_id": "PW-COMMON-006",
+        "platform": "common",
+        "keyword": "扫码领红包",
+        "match_type": "substring",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "BLOCK",
+        "replacement_hint": "严禁引导买家扫描站外二维码领取红包或返现。",
+    },
+    {
+        "rule_id": "PW-COMMON-007",
+        "platform": "common",
+        "keyword": r"(?:加|联系|发|扫).{0,5}(?:微信|v信|vx|wx|企鹅|qq)",
+        "match_type": "regex",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "BLOCK",
+        "replacement_hint": "识别站外社交账号变体引流（微信/VX/WX/QQ），严禁引导脱离官方聊天窗。",
+    },
+    {
+        "rule_id": "PW-COMMON-008",
+        "platform": "common",
+        "keyword": r"(?<!\d)1[3-9]\d{9}(?!\d)",
+        "match_type": "regex",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "REWRITE",
+        "replacement_hint": "出站回复禁止发送个人手机号，自动脱敏并引导走官方客服通道。",
+    },
+    {
+        "rule_id": "PW-COMMON-009",
+        "platform": "common",
+        "keyword": r"(?:全网最低|绝对第一|国家级最佳|百分百有效)",
+        "match_type": "regex",
+        "category": "PROHIBITED_CLAIM",
+        "severity": "REWRITE",
+        "replacement_hint": "规避广告法极限违禁词，改为客观描述商品特性与性价比。",
+    },
+    # --- 淘宝 / 天猫专属红线 ---
+    {
         "rule_id": "PW-TAOBAO-001",
         "platform": "taobao",
         "keyword": "支付宝直接转",
         "match_type": "substring",
         "category": "OFF_PLATFORM_TRAFFIC",
         "severity": "BLOCK",
-        "replacement_hint": "请使用淘宝/天猫官方售后退款或小额打款工具，禁止站外转账。",
+        "replacement_hint": "请使用淘宝/天猫官方售后退款或官方小额打款工具，禁止站外转账。",
     },
+    {
+        "rule_id": "PW-TAOBAO-002",
+        "platform": "taobao",
+        "keyword": "改好评",
+        "match_type": "substring",
+        "category": "REBATE_INDUCEMENT",
+        "severity": "BLOCK",
+        "replacement_hint": "禁止在千牛/旺旺以利益诱导买家修改好评。",
+    },
+    {
+        "rule_id": "PW-TAOBAO-003",
+        "platform": "taobao",
+        "keyword": "线下交易",
+        "match_type": "substring",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "BLOCK",
+        "replacement_hint": "禁止任何形式的线下交易引导，以免触发危及交易安全扣分。",
+    },
+    # --- 拼多多专属红线 ---
     {
         "rule_id": "PW-PDD-001",
         "platform": "pdd",
@@ -111,6 +186,25 @@ DEFAULT_PROHIBITED_WORD_SEEDS: list[dict[str, str]] = [
         "replacement_hint": "拼多多严查站外导流，禁止任何形式的加V/微信号/二维码引导。",
     },
     {
+        "rule_id": "PW-PDD-002",
+        "platform": "pdd",
+        "keyword": "发收款码",
+        "match_type": "substring",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "BLOCK",
+        "replacement_hint": "拼多多严禁非官方收付款渠道，退款/补差仅走平台官方工具。",
+    },
+    {
+        "rule_id": "PW-PDD-003",
+        "platform": "pdd",
+        "keyword": "去淘宝",
+        "match_type": "substring",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "BLOCK",
+        "replacement_hint": "拼多多聊天窗严禁引导买家跳转第三方电商平台。",
+    },
+    # --- 抖音电商 / 抖店专属红线 ---
+    {
         "rule_id": "PW-DOUYIN-001",
         "platform": "douyin",
         "keyword": "加微",
@@ -118,6 +212,24 @@ DEFAULT_PROHIBITED_WORD_SEEDS: list[dict[str, str]] = [
         "category": "OFF_PLATFORM_TRAFFIC",
         "severity": "BLOCK",
         "replacement_hint": "抖店飞鸽严禁站外引流，所有售后凭证仅在飞鸽窗口核对。",
+    },
+    {
+        "rule_id": "PW-DOUYIN-002",
+        "platform": "douyin",
+        "keyword": "私信我",
+        "match_type": "substring",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "REWRITE",
+        "replacement_hint": "抖店禁止含糊“私信”诱导第三方，须明确说明在官方飞鸽客服窗口沟通。",
+    },
+    {
+        "rule_id": "PW-DOUYIN-003",
+        "platform": "douyin",
+        "keyword": "站外下单",
+        "match_type": "substring",
+        "category": "OFF_PLATFORM_TRAFFIC",
+        "severity": "BLOCK",
+        "replacement_hint": "抖店严禁引导私下交易或站外下单，避免封禁飞鸽账号或清退店铺。",
     },
 ]
 
