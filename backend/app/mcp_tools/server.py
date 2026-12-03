@@ -49,6 +49,7 @@ async def list_user_orders(user_id: str) -> dict[str, Any]:
             items.append(
                 {
                     "order_id": o.order_id,
+                    "platform": o.platform,
                     "user_id": o.user_id,
                     "user_tier": o.user_tier,
                     "status": o.status,
@@ -97,6 +98,7 @@ async def query_order(order_id: str, caller_user_id: str | None = None) -> dict[
         return {
             "found": True,
             "order_id": order.order_id,
+            "platform": order.platform,
             "user_id": order.user_id,
             "user_tier": order.user_tier,
             "status": order.status,

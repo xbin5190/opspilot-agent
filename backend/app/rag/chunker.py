@@ -5,13 +5,16 @@ import re
 
 @dataclass(frozen=True)
 class Chunk:
-    """知识库切片结构：每个切片都带有可溯源的稳定 ID（doc_id#cXX）。"""
+    """知识库切片结构：每个切片都带有可溯源的稳定 ID（doc_id#cXX）与平台隔离元数据。"""
 
     chunk_id: str
     doc_id: str
     doc_title: str
     section_title: str
     content: str
+    platform: str = "common"
+    source_url: str = ""
+    verified_at: str = ""
 
 
 def _split_long_text(text: str, max_chars: int = 450, overlap: int = 60) -> list[str]:

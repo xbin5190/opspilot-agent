@@ -18,6 +18,7 @@ from app.agent.memory import (
 )
 from app.agent.schemas import AgentPlan
 from app.config import settings
+from app.config_center import merchant_config_center, normalize_platform
 from app.db.models import AgentTrace, ApprovalRecord
 from app.db.session import AsyncSessionLocal
 from app.llm.router import model_router
@@ -51,6 +52,8 @@ PLANNER_SYSTEM_PROMPT = f"""你是 OpsPilot 电商售后与财务对账治理 Ag
 class AgentState(TypedDict):
     thread_id: str
     trace_id: str
+    platform: str
+    run_mode: str
     user_query: str
     user_id: str | None
     attached_order_id: str | None
@@ -106,6 +109,8 @@ async def _persist_trace(state: AgentState, status_override: str | None = None) 
             trace = AgentTrace(
                 trace_id=state["trace_id"],
                 session_id=state["thread_id"],
+                platform=state.get("platform") or "common",
+                run_mode=state.get("run_mode") or "auto",
                 user_query=state["user_query"],
                 model_tier=state.get("last_model_tier") or "fast",
                 model_name=state.get("last_model_name") or settings.fast_llm_model,
@@ -119,6 +124,8 @@ async def _persist_trace(state: AgentState, status_override: str | None = None) 
             )
             session.add(trace)
         else:
+            existing.platform = state.get("platform") or existing.platform
+            existing.run_mode = state.get("run_mode") or existing.run_mode
             existing.model_tier = state.get("last_model_tier") or existing.model_tier
             existing.model_name = state.get("last_model_name") or existing.model_name
             existing.steps_json = steps_payload
@@ -331,16 +338,22 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
     tool_args["idempotency_key"] = idempotency_key
     plan["tool_args"] = tool_args
 
-    if amount > settings.high_risk_refund_threshold:
+    # 动态读取商家配置中心的高风险退款阈值（改库后免重启立即生效）
+    runtime_cfg = merchant_config_center.get_config()
+    refund_threshold = float(runtime_cfg.high_risk_refund_threshold)
+    current_platform = normalize_platform(state.get("platform") or runtime_cfg.active_platform)
+
+    if amount > refund_threshold:
         approval_id = f"APR-{uuid.uuid4().hex[:8].upper()}"
         pending_info = {
             "approval_id": approval_id,
             "thread_id": state["thread_id"],
             "trace_id": state["trace_id"],
+            "platform": current_platform,
             "order_id": order_id,
             "action_type": "CREATE_REFUND",
             "amount": amount,
-            "threshold": settings.high_risk_refund_threshold,
+            "threshold": refund_threshold,
             "reason": reason,
             "idempotency_key": idempotency_key,
         }
@@ -350,6 +363,7 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
                 approval_id=approval_id,
                 thread_id=state["thread_id"],
                 order_id=order_id,
+                platform=current_platform,
                 action_type="CREATE_REFUND",
                 amount=amount,
                 reason=reason,
@@ -367,8 +381,9 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
                 "node": "policy_guard",
                 "decision": "REQUIRE_APPROVAL",
                 "approval_id": approval_id,
+                "platform": current_platform,
                 "amount": amount,
-                "threshold": settings.high_risk_refund_threshold,
+                "threshold": refund_threshold,
                 "idempotency_key": idempotency_key,
             }
         )
@@ -392,8 +407,9 @@ async def policy_guard_node(state: AgentState) -> dict[str, Any]:
         {
             "node": "policy_guard",
             "decision": "AUTO_APPROVE_LOW_RISK",
+            "platform": current_platform,
             "amount": amount,
-            "threshold": settings.high_risk_refund_threshold,
+            "threshold": refund_threshold,
             "idempotency_key": idempotency_key,
         }
     )
@@ -674,12 +690,17 @@ def make_initial_state(
     thread_id: str | None = None,
     user_id: str | None = None,
     attached_order_id: str | None = None,
+    platform: str | None = None,
 ) -> tuple[AgentState, str]:
     tid = thread_id or f"thr-{uuid.uuid4().hex[:10]}"
     trace_id = f"trc-{uuid.uuid4().hex[:12]}"
+    runtime_cfg = merchant_config_center.get_config()
+    resolved_platform = normalize_platform(platform or runtime_cfg.active_platform)
     state: AgentState = {
         "thread_id": tid,
         "trace_id": trace_id,
+        "platform": resolved_platform,
+        "run_mode": runtime_cfg.run_mode,
         "user_query": user_query,
         "user_id": (user_id or "").strip() or None,
         "attached_order_id": (attached_order_id or "").strip() or None,

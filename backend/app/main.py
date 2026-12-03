@@ -20,6 +20,14 @@ from app.agent.graph import (
 )
 from app.agent.schemas import ApprovalDecisionRequest
 from app.config import PROJECT_ROOT, settings
+from app.config_center import (
+    KB_PLATFORMS,
+    RUN_MODES,
+    SUPPORTED_PLATFORMS,
+    merchant_config_center,
+    normalize_platform,
+)
+from app.db.migrate import ensure_m45_schema
 from app.db.models import AgentTrace, ApprovalRecord, Order, Product
 from app.db.session import AsyncSessionLocal
 from app.infra.redis_guard import redis_guard
@@ -30,6 +38,8 @@ from app.rag.qa import RAGQAService
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await ensure_m45_schema()
+    await merchant_config_center.load_from_db()
     await init_graph_checkpointer()
     await redis_guard.init()
     try:
@@ -39,7 +49,7 @@ async def lifespan(_app: FastAPI):
         await close_graph_checkpointer()
 
 
-app = FastAPI(title="OpsPilot API (v2 Production Harness)", version="0.4.0", lifespan=lifespan)
+app = FastAPI(title="OpsPilot API (v2 Production Harness)", version="0.4.5", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -84,10 +94,11 @@ async def _get_today_tokens_used() -> int:
 
 async def _check_daily_token_budget() -> None:
     used = await _get_today_tokens_used()
-    if used >= settings.daily_token_budget:
+    budget = merchant_config_center.get_config().daily_token_budget
+    if used >= budget:
         raise HTTPException(
             status_code=429,
-            detail=f"已触发日 Token 预算保护（今日已用 {used} / 上限 {settings.daily_token_budget}）。",
+            detail=f"已触发日 Token 预算保护（今日已用 {used} / 上限 {budget}）。",
         )
 
 
@@ -95,6 +106,7 @@ class RAGQueryRequest(BaseModel):
     query: str = Field(..., min_length=1, description="用户查询问题")
     top_k: int = Field(default=3, ge=1, le=8, description="召回片段数量")
     mode: str = Field(default="hybrid", pattern="^(bm25|vector|hybrid)$", description="检索模式")
+    platform: str | None = Field(default=None, description="可选电商平台过滤（taobao/pdd/douyin）")
 
 
 class ChatStreamRequest(BaseModel):
@@ -102,6 +114,30 @@ class ChatStreamRequest(BaseModel):
     thread_id: str | None = Field(default=None, description="可选会话线程 ID")
     user_id: str | None = Field(default=None, description="可选当前登录买家 ID（空表示运营客服视角）")
     attached_order_id: str | None = Field(default=None, description="可选通过订单卡片附带的订单号")
+    platform: str | None = Field(default=None, description="可选当前电商平台（taobao/pdd/douyin）")
+
+
+class MerchantConfigUpdateRequest(BaseModel):
+    shop_name: str | None = Field(default=None, max_length=128)
+    active_platform: str | None = Field(default=None, description="taobao / pdd / douyin")
+    run_mode: str | None = Field(default=None, description="auto / copilot / emergency_stop")
+    high_risk_refund_threshold: float | None = Field(default=None, ge=0.0)
+    daily_token_budget: int | None = Field(default=None, ge=1000)
+    enable_prohibited_word_guard: bool | None = None
+    enable_emotion_escalation: bool | None = None
+    platform_personas: dict[str, dict[str, str]] | None = None
+    llm_override: dict[str, dict[str, Any]] | None = None
+
+
+class ProhibitedWordUpsertRequest(BaseModel):
+    rule_id: str | None = Field(default=None, max_length=64)
+    platform: str = Field(default="common", description="taobao / pdd / douyin / common")
+    keyword: str = Field(..., min_length=1, max_length=128)
+    match_type: str = Field(default="substring", pattern="^(substring|regex)$")
+    category: str = Field(default="OFF_PLATFORM_TRAFFIC", max_length=32)
+    severity: str = Field(default="BLOCK", pattern="^(BLOCK|REWRITE|WARN)$")
+    replacement_hint: str = Field(default="", max_length=256)
+    enabled: bool = True
 
 
 def _sse_event(event_type: str, data: dict[str, Any]) -> str:
@@ -111,28 +147,84 @@ def _sse_event(event_type: str, data: dict[str, Any]) -> str:
 @app.get("/health")
 async def health():
     today_tokens = await _get_today_tokens_used()
+    cfg = merchant_config_center.get_config()
     return {
         "status": "ok",
-        "milestone": "M4-v2",
+        "milestone": "M4.5-v2",
         "database_backend": "postgresql" if settings.is_postgres else "sqlite",
         "checkpointer_backend": get_checkpointer_backend(),
         "redis_backend": redis_guard.backend,
         "circuit_breaker": model_router.get_circuit_status(),
         "kb_chunks": len(retriever.chunks),
         "mcp_tools": sorted(ALLOWED_TOOLS),
-        "high_risk_refund_threshold": settings.high_risk_refund_threshold,
+        "active_platform": cfg.active_platform,
+        "supported_platforms": list(SUPPORTED_PLATFORMS),
+        "run_mode": cfg.run_mode,
+        "config_version": cfg.config_version,
+        "high_risk_refund_threshold": cfg.high_risk_refund_threshold,
         "embedding_provider": settings.embedding_provider,
-        "fast_llm_model": settings.fast_llm_model,
+        "fast_llm_model": cfg.llm_override.get("fast", {}).get("model") or settings.fast_llm_model,
         "today_tokens_used": today_tokens,
-        "daily_token_budget": settings.daily_token_budget,
+        "daily_token_budget": cfg.daily_token_budget,
     }
 
 
+@app.get("/api/merchant/config")
+async def get_merchant_config():
+    """读取当前商家动态配置（脱敏返回，绝不回显明文 API Key）。"""
+    return merchant_config_center.get_config().to_public_dict()
+
+
+@app.put("/api/merchant/config")
+async def update_merchant_config(req: MerchantConfigUpdateRequest):
+    """零代码修改商家配置并热加载生效（免改 .env、免重启服务）。"""
+    patch = req.model_dump(exclude_none=True)
+    try:
+        updated = await merchant_config_center.update_config(patch)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return updated.to_public_dict()
+
+
+@app.get("/api/merchant/prohibited-words")
+async def list_prohibited_words(
+    platform: str | None = Query(default=None, description="按平台过滤（taobao/pdd/douyin/common）"),
+    enabled_only: bool = Query(default=False, description="是否仅返回启用规则"),
+):
+    if platform and platform.strip().lower() not in KB_PLATFORMS:
+        raise HTTPException(status_code=422, detail=f"不支持的平台: {platform}")
+    items = merchant_config_center.get_prohibited_words(platform=platform, enabled_only=enabled_only)
+    return {"count": len(items), "items": items}
+
+
+@app.post("/api/merchant/prohibited-words")
+async def upsert_prohibited_word(req: ProhibitedWordUpsertRequest):
+    try:
+        item = await merchant_config_center.upsert_prohibited_word(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/merchant/prohibited-words/{rule_id}")
+async def delete_prohibited_word(rule_id: str):
+    deleted = await merchant_config_center.delete_prohibited_word(rule_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"未找到违禁词规则 {rule_id}")
+    return {"ok": True, "rule_id": rule_id}
+
+
 @app.get("/api/demo/users")
-async def list_demo_users():
-    """供控制台渲染买家身份切换器及仿拼多多「点击发送该订单」卡片（数据直查 SQLite）。"""
+async def list_demo_users(
+    platform: str | None = Query(default=None, description="按电商平台过滤买家与订单（taobao/pdd/douyin）"),
+):
+    """供控制台渲染买家身份切换器及订单上下文卡片（支持按 platform 过滤）。"""
+    plat_filter = normalize_platform(platform) if platform else None
     async with AsyncSessionLocal() as session:
-        orders = (await session.execute(select(Order).order_by(Order.user_id.asc(), Order.created_at.desc()))).scalars().all()
+        stmt = select(Order).order_by(Order.user_id.asc(), Order.created_at.desc())
+        if plat_filter:
+            stmt = stmt.where(Order.platform == plat_filter)
+        orders = (await session.execute(stmt)).scalars().all()
         products = {p.sku_id: p for p in (await session.execute(select(Product))).scalars().all()}
 
     users_map: dict[str, dict[str, Any]] = {}
@@ -145,6 +237,7 @@ async def list_demo_users():
         entry["orders"].append(
             {
                 "order_id": o.order_id,
+                "platform": o.platform,
                 "product_name": p.name if p else o.sku_id,
                 "category": p.category if p else "",
                 "payable_amount": o.payable_amount,
@@ -152,7 +245,7 @@ async def list_demo_users():
                 "supports_7d_return": p.supports_7d_return if p else True,
             }
         )
-    return {"users": list(users_map.values())}
+    return {"platform": plat_filter, "users": list(users_map.values())}
 
 
 @app.get("/api/kb/chunk")
@@ -211,6 +304,7 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
         thread_id=req.thread_id,
         user_id=req.user_id,
         attached_order_id=req.attached_order_id,
+        platform=req.platform,
     )
     config = {"configurable": {"thread_id": thread_id}}
 
@@ -220,6 +314,8 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
             {
                 "thread_id": thread_id,
                 "trace_id": initial_state["trace_id"],
+                "platform": initial_state["platform"],
+                "run_mode": initial_state["run_mode"],
                 "query": req.query,
                 "user_id": initial_state["user_id"],
                 "attached_order_id": initial_state["attached_order_id"],

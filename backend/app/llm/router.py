@@ -4,6 +4,7 @@ import time
 import httpx
 
 from app.config import settings
+from app.config_center import merchant_config_center
 
 # 参考估算单价（人民币 / 100 万 Token，用于成本可观测性演示；实际以账单为准）
 TIER_PRICING_CNY_PER_1M: dict[str, tuple[float, float]] = {
@@ -81,18 +82,20 @@ class ModelRouter:
         return False
 
     def _raw_endpoint(self, tier: str) -> tuple[str, str, str] | None:
-        if tier == "strong" and _is_usable_api_key(settings.strong_llm_api_key):
-            return (
-                settings.strong_llm_base_url.rstrip("/"),
-                settings.strong_llm_api_key,
-                settings.strong_llm_model,
-            )
-        if tier == "fast" and _is_usable_api_key(settings.fast_llm_api_key):
-            return (
-                settings.fast_llm_base_url.rstrip("/"),
-                settings.fast_llm_api_key,
-                settings.fast_llm_model,
-            )
+        override = merchant_config_center.get_llm_override(tier)
+        if tier == "strong":
+            api_key = override.get("api_key") or settings.strong_llm_api_key
+            base_url = override.get("base_url") or settings.strong_llm_base_url
+            model = override.get("model") or settings.strong_llm_model
+            if _is_usable_api_key(api_key):
+                return (base_url.rstrip("/"), api_key, model)
+            return None
+        if tier == "fast":
+            api_key = override.get("api_key") or settings.fast_llm_api_key
+            base_url = override.get("base_url") or settings.fast_llm_base_url
+            model = override.get("model") or settings.fast_llm_model
+            if _is_usable_api_key(api_key):
+                return (base_url.rstrip("/"), api_key, model)
         return None
 
     def resolve_endpoint(self, tier: str = "fast") -> tuple[str, str, str, str, bool, bool]:

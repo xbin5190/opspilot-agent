@@ -31,11 +31,28 @@ class PgVectorStore:
                     CREATE TABLE IF NOT EXISTS kb_chunks_vec (
                         chunk_id TEXT PRIMARY KEY,
                         doc_id TEXT NOT NULL,
+                        platform TEXT NOT NULL DEFAULT 'common',
                         doc_title TEXT NOT NULL,
                         section_title TEXT NOT NULL,
                         content TEXT NOT NULL,
                         embedding vector({self.dim}) NOT NULL
                     )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    ALTER TABLE kb_chunks_vec
+                    ADD COLUMN IF NOT EXISTS platform TEXT NOT NULL DEFAULT 'common'
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_kb_chunks_vec_platform
+                    ON kb_chunks_vec (platform)
                     """
                 )
             )
@@ -56,8 +73,8 @@ class PgVectorStore:
             await conn.execute(text("TRUNCATE TABLE kb_chunks_vec"))
             stmt = text(
                 """
-                INSERT INTO kb_chunks_vec (chunk_id, doc_id, doc_title, section_title, content, embedding)
-                VALUES (:chunk_id, :doc_id, :doc_title, :section_title, :content, CAST(:embedding AS vector))
+                INSERT INTO kb_chunks_vec (chunk_id, doc_id, platform, doc_title, section_title, content, embedding)
+                VALUES (:chunk_id, :doc_id, :platform, :doc_title, :section_title, :content, CAST(:embedding AS vector))
                 """
             )
             for chunk, vec in zip(chunks, vectors):
@@ -66,6 +83,7 @@ class PgVectorStore:
                     {
                         "chunk_id": chunk.chunk_id,
                         "doc_id": chunk.doc_id,
+                        "platform": chunk.platform or "common",
                         "doc_title": chunk.doc_title,
                         "section_title": chunk.section_title,
                         "content": chunk.content,
@@ -74,19 +92,42 @@ class PgVectorStore:
                 )
         return len(chunks)
 
-    async def vector_search(self, query_vec: list[float], top_k: int = 12) -> list[dict[str, Any]]:
-        """在 PostgreSQL 侧利用 HNSW 索引执行原生余弦相似度检索（1 - cosine_distance）。"""
+    async def vector_search(
+        self,
+        query_vec: list[float],
+        top_k: int = 12,
+        platforms: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """在 PostgreSQL 侧利用 HNSW 索引执行原生余弦相似度检索（支持按 platform 强过滤）。"""
         if not settings.is_postgres:
             return []
-        stmt = text(
-            """
-            SELECT chunk_id, doc_id, doc_title, section_title, content,
-                   1 - (embedding <=> CAST(:qvec AS vector)) AS cosine_sim
-            FROM kb_chunks_vec
-            ORDER BY embedding <=> CAST(:qvec AS vector)
-            LIMIT :top_k
-            """
-        )
+        if platforms:
+            stmt = text(
+                """
+                SELECT chunk_id, doc_id, platform, doc_title, section_title, content,
+                       1 - (embedding <=> CAST(:qvec AS vector)) AS cosine_sim
+                FROM kb_chunks_vec
+                WHERE platform = ANY(:platforms)
+                ORDER BY embedding <=> CAST(:qvec AS vector)
+                LIMIT :top_k
+                """
+            )
+            params: dict[str, Any] = {
+                "qvec": _vec_literal(query_vec),
+                "top_k": top_k,
+                "platforms": list(platforms),
+            }
+        else:
+            stmt = text(
+                """
+                SELECT chunk_id, doc_id, platform, doc_title, section_title, content,
+                       1 - (embedding <=> CAST(:qvec AS vector)) AS cosine_sim
+                FROM kb_chunks_vec
+                ORDER BY embedding <=> CAST(:qvec AS vector)
+                LIMIT :top_k
+                """
+            )
+            params = {"qvec": _vec_literal(query_vec), "top_k": top_k}
         async with engine.connect() as conn:
-            rows = (await conn.execute(stmt, {"qvec": _vec_literal(query_vec), "top_k": top_k})).mappings().all()
+            rows = (await conn.execute(stmt, params)).mappings().all()
         return [dict(r) for r in rows]
