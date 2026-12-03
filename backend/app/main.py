@@ -500,6 +500,8 @@ async def chat_stream(req: ChatStreamRequest, request: Request):
                                 "guard_events": node_out.get("guard_events", []),
                                 "saved_loss_cny": node_out.get("saved_loss_cny", 0.0),
                                 "answer": node_out.get("final_answer"),
+                                "buyer_reply": node_out.get("buyer_reply") or node_out.get("final_answer"),
+                                "audit_payload": node_out.get("audit_payload") or {},
                                 "citations": node_out.get("citations", []),
                                 "invalid_citations": node_out.get("invalid_citations", []),
                                 "prompt_tokens": vals.get("prompt_tokens", 0),

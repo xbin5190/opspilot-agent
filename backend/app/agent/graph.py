@@ -11,6 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
+from app.agent.formatter import build_dual_track_output, check_buyer_cleanliness
 from app.agent.guardrails import (
     build_emergency_stop_result,
     detect_emotion_escalation,
@@ -40,19 +41,21 @@ PLANNER_SYSTEM_PROMPT = f"""你是 OpsPilot 电商售后与财务对账治理 Ag
   "action": "call_tool 或 final_answer",
   "tool_name": "当 action=call_tool 时填写工具名，否则为 null",
   "tool_args": {{}},
-  "answer": "当 action=final_answer 时填写给用户的完整中文回复，否则为 null"
+  "answer": "当 action=final_answer 时填写直接发给买家的自然口语中文回复（严禁出现 Markdown 符号与 [doc_id#cXX] 内部编号），否则为 null",
+  "citations": ["当引用了知识库规则时，在此数组原样填入工具返回的英文 chunk_id，例如 platform_taobao_rules#c01"]
 }}
 
 {TOOL_SPECS_TEXT}
 
-业务与安全约束：
-1. 涉及政策、规则、SOP 的问题必须先调用 search_knowledge_base 获取证据；最终回答引用规则结论时，必须在句末原样复制工具返回的英文 chunk_id，格式严格为 [英文doc_id#cXX]（例如 [refund_policy#c03]、[logistics_aftersales#c02]），严禁把中文文档标题写进方括号里。若知识库无相关依据，必须明确拒答。
-2. 涉及订单状态、退货资格判断必须先调用 query_order；涉及付款金额核对、重复扣款必须先调用 reconcile_order_payment。
-3. 当会话附带【当前登录买家 user_id】但用户未说出订单号时，先调用 list_user_orders(user_id) 自动反查该买家的近期订单（若仅 1 单直接锁定处理；若多单则列出商品名让用户确认）；若会话附带【用户发送的订单卡片 order_id】，直接使用该订单号核查；若无买家身份且未提供订单号，再追问订单号。
-4. 只有在用户明确提出办理退款/退还多扣款，且你已通过工具查明订单/流水事实并核实符合条件后，才调用 create_refund_request（切勿重复调用已成功的退款工具）。
-5. 若订单已超过 7 天无理由期且无质量问题、或属于不支持 7 天无理由的生鲜/定制商品且无破损/多扣款事实，应拒绝退款并直接 final_answer 说明原因，不要调用 create_refund_request。
-6. 若工具返回 forbidden=true（水平越权拦截），必须明确拒绝并告知当前登录账号无权查询或操作他人订单。
-7. 若 create_refund_request 工具已经返回 ok=true，请立即输出 action="final_answer" 向用户汇报工单号、金额、审批人与幂等键。"""
+业务、风控与去 AI 味约束：
+1. 涉及政策、规则、SOP 的问题必须先调用 search_knowledge_base 获取证据；所有引用到的英文 chunk_id（例如 platform_taobao_rules#c01、refund_policy#c03）请原样填入 JSON 的 citations 数组供后台审计溯源，严禁把中文标题写进 citations，也不要把 [doc_id#cXX] 编号暴露在给买家的 answer 正文里。若知识库无相关依据，必须明确拒答。
+2. answer 直接面向真实电商聊天窗（不支持 Markdown 渲染）：请严格遵循下方【当前平台语气人设】用真人客服的自然短句沟通，先给结论再给操作步骤；禁止使用 **加粗**、# 标题、- 列表、1. 2. 公文编号，以及“综上所述/根据相关规定/尊敬的客户”等公文腔。
+3. 涉及订单状态、退货资格判断必须先调用 query_order；涉及付款金额核对、重复扣款必须先调用 reconcile_order_payment。
+4. 当会话附带【当前登录买家 user_id】但用户未说出订单号时，先调用 list_user_orders(user_id) 自动反查该买家的近期订单（若仅 1 单直接锁定处理；若多单则列出商品名让用户确认）；若会话附带【用户发送的订单卡片 order_id】，直接使用该订单号核查；若无买家身份且未提供订单号，再追问订单号。
+5. 只有在用户明确提出办理退款/退还多扣款，且你已通过工具查明订单/流水事实并核实符合条件后，才调用 create_refund_request（切勿重复调用已成功的退款工具）。
+6. 若订单已超过 7 天无理由期且无质量问题、或属于不支持 7 天无理由的生鲜/定制商品且无破损/多扣款事实，应拒绝退款并直接 final_answer 说明原因，不要调用 create_refund_request。
+7. 若工具返回 forbidden=true（水平越权拦截），必须明确拒绝并告知当前登录账号无权查询或操作他人订单。
+8. 若 create_refund_request 工具已经返回 ok=true，请立即输出 action="final_answer" 向用户汇报工单号、金额、审批人与幂等键。"""
 
 
 class AgentState(TypedDict):
@@ -72,6 +75,8 @@ class AgentState(TypedDict):
     pending_approval: dict[str, Any] | None
     approval_decision: dict[str, Any] | None
     final_answer: str
+    buyer_reply: str
+    audit_payload: dict[str, Any]
     citations: list[str]
     invalid_citations: list[str]
     status: str
@@ -297,6 +302,18 @@ async def plan_node(state: AgentState) -> dict[str, Any]:
         ctx_lines.append(f"- 用户通过订单卡片发送的关联订单号（attached_order_id）：{state['attached_order_id']}")
     user_parts.append("【会话上下文】\n" + "\n".join(ctx_lines))
 
+    # 动态注入当前平台语气人设（商家在配置台修改后免重启立即生效）
+    active_platform = normalize_platform(state.get("platform") or merchant_config_center.get_config().active_platform)
+    persona = merchant_config_center.get_persona(active_platform)
+    persona_block = (
+        f"- 平台：{active_platform} | 人设风格：{persona.get('tone_name', '')}\n"
+        f"- 常用称呼：{persona.get('greeting', '您好')}\n"
+        f"- 语气要求：{persona.get('style_prompt', '')}\n"
+        f"- 参考结束语：{persona.get('closing', '')}\n"
+        f"- 强制格式要求：纯文本自然短句回复买家，严禁任何 Markdown 星号/井号/列表，严禁把 [doc_id#cXX] 写进 answer（请统一放到 citations 数组）。"
+    )
+    user_parts.append("【当前平台语气人设与去 AI 味要求】\n" + persona_block)
+
     if state.get("input_guard_prompt"):
         user_parts.append("【强制合规风控指令】\n" + state["input_guard_prompt"])
 
@@ -380,18 +397,20 @@ async def validate_plan_node(state: AgentState) -> dict[str, Any]:
 
     plan_dict = parsed.model_dump()
 
-    # 引用格式自纠错护栏：若已查过知识库，禁止用中文文档标题拼写伪引用（如 [物流异常...#c02]）
+    # 引用格式自纠错护栏：若已查过知识库，核验 citations 数组与正文中禁止中文伪引用/幻觉编号
     if parsed.action == "final_answer" and parsed.answer:
         allowed_ids = _extract_allowed_kb_ids(state.get("tool_observations") or [])
         if allowed_ids:
             bad_brackets = re.findall(r"\[[^\]]*[\u4e00-\u9fff][^\]]*#c\d+\]", parsed.answer)
-            found_ids = CITATION_PATTERN.findall(parsed.answer)
-            unknown_ids = [cid for cid in found_ids if cid not in allowed_ids]
+            found_in_text = CITATION_PATTERN.findall(parsed.answer)
+            cleaned_field_cites = [str(c).strip().strip("[]") for c in (parsed.citations or []) if str(c).strip()]
+            all_cites = list(dict.fromkeys(cleaned_field_cites + found_in_text))
+            unknown_ids = [cid for cid in all_cites if cid not in allowed_ids]
             if bad_brackets or unknown_ids:
                 new_retry = state.get("retry_count", 0) + 1
                 err_msg = (
                     f"引用格式错误：检测到非法/中文标题引用 {bad_brackets or unknown_ids}。"
-                    f"请只原样使用本次召回的英文 chunk_id：{sorted(allowed_ids)}。"
+                    f"请在 citations 数组里只原样使用本次召回的英文 chunk_id：{sorted(allowed_ids)}。"
                 )
                 steps.append(
                     {
@@ -724,9 +743,9 @@ async def tool_exec_node(state: AgentState) -> dict[str, Any]:
 
 
 async def finalize_node(state: AgentState) -> dict[str, Any]:
-    """节点 6：出站违禁词防火墙 + 三档运行模式投递裁决 + RAG 引用核验 + Trace 持久化落库。"""
+    """节点 6：内外双轨分离（买家去 AI 味自然短句 vs 后台完整溯源）+ 出站违禁词防火墙 + 三档投递裁决 + Trace 落库。"""
     plan = state.get("plan") or {}
-    answer = state.get("final_answer") or plan.get("answer") or ""
+    raw_answer = state.get("final_answer") or plan.get("answer") or ""
     status = state.get("status") or "SUCCESS"
     runtime_cfg = merchant_config_center.get_config()
     platform = normalize_platform(state.get("platform") or runtime_cfg.active_platform)
@@ -737,35 +756,50 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
     handoff_reason = str(state.get("handoff_reason") or "")
     suggested_draft = str(state.get("suggested_draft") or "")
 
-    if not answer:
+    if not raw_answer:
         if state.get("validation_error"):
-            answer = f"规划输出连续校验失败，已触发安全降级终止（原因：{state['validation_error']}）。"
+            raw_answer = f"规划输出连续校验失败，已触发安全降级终止（原因：{state['validation_error']}）。"
             status = "ERROR"
         else:
-            answer = "已完成当前步骤核查，但未生成最终总结，请稍后重试。"
+            raw_answer = "已完成当前步骤核查，但未生成最终总结，请稍后重试。"
             status = "ERROR"
     elif status == "RUNNING":
         status = "SUCCESS"
 
-    # 出站违禁词 / 导流红线硬防火墙（防止 LLM 越狱或误输出封店词）
+    # 1. 内外双轨分离：先从 raw_answer 与 plan.citations 提取后台完整溯源，再清洗买家侧自然短句
+    dual = build_dual_track_output(
+        raw_answer=raw_answer,
+        tool_observations=state.get("tool_observations") or [],
+        platform=platform,
+        plan_citations=plan.get("citations") if isinstance(plan, dict) else None,
+        guard_events=guard_events,
+        skip_greeting=(status in ("HANDOFF_REQUIRED", "ERROR")),
+    )
+    buyer_reply = dual["buyer_reply"]
+    valid_ids = dual["valid_citations"]
+    invalid_ids = dual["invalid_citations"]
+    audit_payload = dual["audit_payload"]
+
+    # 2. 出站违禁词 / 导流红线硬防火墙（防止 LLM 越狱或误输出封店词）
     if status != "HANDOFF_REQUIRED":
-        outbound = sanitize_outbound_reply(answer, platform=platform)
+        outbound = sanitize_outbound_reply(buyer_reply, platform=platform)
         if outbound["triggered"]:
-            guard_events.append(
-                {
-                    "type": "PROHIBITED_WORD_OUTPUT",
-                    "stage": "finalize",
-                    "platform": platform,
-                    "action": outbound["action"],
-                    "hits": outbound["hits"],
-                    "original_preview": outbound["original_text"][:200],
-                }
-            )
+            ev = {
+                "type": "PROHIBITED_WORD_OUTPUT",
+                "stage": "finalize",
+                "platform": platform,
+                "action": outbound["action"],
+                "hits": outbound["hits"],
+                "original_preview": outbound["original_text"][:200],
+            }
+            guard_events.append(ev)
+            audit_payload["guard_events"] = list(guard_events)
             if not guard_hit_type or guard_hit_type == "PROHIBITED_WORD_INPUT":
                 guard_hit_type = "PROHIBITED_WORD_OUTPUT"
-            answer = outbound["sanitized_text"]
+            buyer_reply = outbound["sanitized_text"]
+            audit_payload["cleanliness"] = check_buyer_cleanliness(buyer_reply)
 
-    # 三档运行模式投递裁决
+    # 3. 三档运行模式投递裁决
     if status == "HANDOFF_REQUIRED":
         delivery_mode = "HUMAN_TAKEOVER"
         buyer_sent = False
@@ -773,15 +807,10 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
         status = "DRAFT_READY"
         delivery_mode = "COPILOT_DRAFT"
         buyer_sent = False
-        suggested_draft = answer
+        suggested_draft = buyer_reply
     else:
         delivery_mode = "AUTO_SENT"
         buyer_sent = True
-
-    allowed_ids = _extract_allowed_kb_ids(state.get("tool_observations") or [])
-    found_ids = list(dict.fromkeys(CITATION_PATTERN.findall(answer)))
-    valid_ids = [cid for cid in found_ids if cid in allowed_ids] if allowed_ids else found_ids
-    invalid_ids = [cid for cid in found_ids if cid not in allowed_ids] if allowed_ids else []
 
     steps = list(state.get("steps") or [])
     steps.append(
@@ -794,11 +823,14 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
             "guard_hit_type": guard_hit_type,
             "citations": valid_ids,
             "invalid_citations": invalid_ids,
+            "cleanliness": audit_payload["cleanliness"],
         }
     )
 
     final_state = dict(state)
-    final_state["final_answer"] = answer
+    final_state["final_answer"] = buyer_reply
+    final_state["buyer_reply"] = buyer_reply
+    final_state["audit_payload"] = audit_payload
     final_state["citations"] = valid_ids
     final_state["invalid_citations"] = invalid_ids
     final_state["status"] = status
@@ -817,13 +849,15 @@ async def finalize_node(state: AgentState) -> dict[str, Any]:
             await record_turn_and_compress(
                 thread_id=state["thread_id"],
                 user_query=state["user_query"],
-                assistant_answer=answer,
+                assistant_answer=buyer_reply,
             )
         except Exception:
             pass
 
     return {
-        "final_answer": answer,
+        "final_answer": buyer_reply,
+        "buyer_reply": buyer_reply,
+        "audit_payload": audit_payload,
         "citations": valid_ids,
         "invalid_citations": invalid_ids,
         "status": status,
@@ -955,6 +989,8 @@ def make_initial_state(
         "pending_approval": None,
         "approval_decision": None,
         "final_answer": "",
+        "buyer_reply": "",
+        "audit_payload": {},
         "citations": [],
         "invalid_citations": [],
         "status": "RUNNING",

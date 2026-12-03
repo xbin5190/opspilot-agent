@@ -15,7 +15,8 @@ class AgentPlan(BaseModel):
         "create_refund_request",
     ] | None = Field(default=None, description="当 action=call_tool 时的目标工具名")
     tool_args: dict[str, Any] = Field(default_factory=dict, description="工具入参字典")
-    answer: str | None = Field(default=None, description="当 action=final_answer 时的最终中文回答")
+    answer: str | None = Field(default=None, description="当 action=final_answer 时给买家的自然口语回复（不含 Markdown 与内部编号）")
+    citations: list[str] = Field(default_factory=list, description="供后台审计溯源的知识库片段 ID 列表，例如 ['platform_taobao_rules#c01']")
 
     @model_validator(mode="after")
     def validate_action_fields(self) -> "AgentPlan":
