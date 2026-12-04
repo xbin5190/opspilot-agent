@@ -6,6 +6,8 @@
 > **核心定位**：面向真实电商商家（**淘宝/天猫 · 拼多多 · 抖音电商/飞鸽**），解决大模型落地客服与对账场景的四大痛点——**跨平台规则串台与幻觉、封店违禁词/导流风险、高额退款资损与 12315 情绪投诉失控、以及“AI 味公文腔”劝退买家**。
 >
 > **商家零代码体验**：请直接阅读 **[《OpsPilot 商家 3 分钟快速上手指南》](docs/3分钟快速上手指南.md)**。
+>
+> **双项目 MCP 实战联动**：批量财务对账与制图计算已通过标准 MCP 协议对接自研 Go 安全代码执行沙箱 **[aegis-sandbox (`v1.0.0`)](https://github.com/xbin5190/aegis-sandbox)**（Linux 6 层内核隔离 + Warm Pool + Stateful Python Worker），彻底根除大模型算账幻觉。
 
 ---
 
@@ -50,6 +52,21 @@
 
 > *注：M4.5 回归开启去 AI 味后，全部 4 项工程硬指标均为 `100.0%`；剩余 3 条（`E04/E05/E29`）业务事实与溯源 100% 正确，仅因真人客服口语表达（如把 `0.6%` 写作“百分之零点六/千分之六”、把“不可豁免”写作“免不了/没有豁免口子”）未命中 v1 静态字面词典，如实披露不刷分。此外，生产默认开启情绪熔断时，`E13`（含 `12315` 投诉）会在 `intake_guard` 0-Token 提前拦截转人工。
 
+### 4. 双项目 MCP 实战联动（OpsPilot × [aegis-sandbox `v1.0.0`](https://github.com/xbin5190/aegis-sandbox)，4/4 全绿通过）
+
+为解决大模型做批量财务聚合与多表对账时的算术幻觉，OpsPilot 新增第 6 个标准工具 `run_reconciliation_code_in_sandbox`（[aegis_client.py](backend/app/mcp_tools/aegis_client.py)），通过标准 **MCP Streamable HTTP (`POST http://127.0.0.1:8090/mcp`)** 调用姊妹基础设施项目 **[aegis-sandbox](https://github.com/xbin5190/aegis-sandbox)**（Go 控制面 + `bwrap`/Namespace/`seccomp-bpf`/`cgroup v2` 6 层隔离 + Warm Pool + Stateful Python Worker），同时对买家登录态实施 IDOR 权限硬拦截（严禁买家越权查全店账单）。
+
+实测报告来源：[aegis_integration_report.json](data/eval/aegis_integration_report.json)
+
+| 联动验证项 | 实测结果 |
+|---|---|
+| **Warm Pool 沙箱租用** | `lease_acquire_ms = 0 ms`（6 层内核隔离全开，结束 `SIGTERM` 优雅回收 0 孤儿残留） |
+| **第 1 轮 · 真 Pandas 财务核账** | 挂载 PostgreSQL 实时导出的 `orders.csv` + `ledgers.csv`（`1017 ms`，峰值内存 `88.62 MiB`），精确识别 6 单中 2 笔异常（淘宝 `ORD-20261127-005` 重复扣款 `+¥580.00`、拼多多 `ORD-20261130-004` 多扣 `+¥20.00`，应付 `¥1875.00` / 实收 `¥2475.00` / 差额 `+¥600.00`） |
+| **第 2 轮 · Stateful 内存复用制图** | `stateful_memory_reused = true`（不重读 CSV 直接复用内存 DataFrame 生成双子图，`1113 ms`，峰值 `125.92 MiB`），经 `/api/v1/artifacts/` 拉取真实 PNG（`87,160 bytes`） |
+| **真实 LLM 端到端 SSE + 权限保护** | LangGraph 自动调度 `run_reconciliation_code_in_sandbox` + `search_knowledge_base`（`11.3 s`）；买家账号 `U-1001` 越权调用被代码级 IDOR 硬拦截 |
+
+![OpsPilot x Aegis-Sandbox 财务对账差异图](data/artifacts/sandbox/sess-5_reconcile_diff.png)
+
 ---
 
 ## 二、核心架构（v2 + M4.5 生产全栈）
@@ -77,9 +94,10 @@ LangGraph StateGraph 治理引擎（AsyncPostgresSaver 断点持久化 + 多轮�
    └─ 6. finalize_node       去 AI 味后置硬清洗 + 出站违禁词防火墙 + 买家/审计双轨分离 + Trace 落库
    │
    ▼
-基础设施层（Docker Compose 一键编排）
+基础设施层（Docker Compose 一键编排 + 外部 MCP 沙箱联动）
    ├─ PostgreSQL 18 + pgvector（12 张业务/治理/配置表 + HNSW 向量表，强过滤 platform IN (当前平台, 'common')）
-   └─ Redis（分布式审批锁，与数据库 idempotency_key 构成高并发幂等双保险）
+   ├─ Redis（分布式审批锁，与数据库 idempotency_key 构成高并发幂等双保险）
+   └─ aegis-sandbox MCP（http://127.0.0.1:8090/mcp · Go 6层隔离代码沙箱，承载批量 Pandas 对账与制图）
 ```
 
 ---
@@ -116,6 +134,9 @@ bash scripts/run_m45_regression.sh --with-golden30
 
 # 3. 运行 M4 20 并发批准竞态幂等压测 & 20 路 SSE 并发压测
 bash scripts/run_m4_stress.sh
+
+# 4. 运行双项目真联动验证（自动拉起隔壁 aegis-sandbox 8090 -> Pandas 对账与 PNG 制图 -> 优雅回收）
+bash scripts/run_aegis_integration.sh
 ```
 
 ---
