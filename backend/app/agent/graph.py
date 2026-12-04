@@ -697,13 +697,19 @@ async def tool_exec_node(state: AgentState) -> dict[str, Any]:
     if caller_uid:
         if tool_name == "list_user_orders":
             tool_args["user_id"] = caller_uid
-        elif tool_name in ("query_order", "reconcile_order_payment", "create_refund_request"):
+        elif tool_name in (
+            "query_order",
+            "reconcile_order_payment",
+            "create_refund_request",
+            "run_reconciliation_code_in_sandbox",
+        ):
             tool_args["caller_user_id"] = caller_uid
 
     t0 = time.perf_counter()
+    tool_timeout = 35.0 if tool_name == "run_reconciliation_code_in_sandbox" else 20.0
 
     try:
-        result = await asyncio.wait_for(call_mcp_tool(tool_name, tool_args), timeout=20.0)
+        result = await asyncio.wait_for(call_mcp_tool(tool_name, tool_args), timeout=tool_timeout)
         ok = True
     except Exception as exc:
         result = {"ok": False, "error": f"工具执行异常: {exc}"}

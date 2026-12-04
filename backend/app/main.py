@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime
 import json
+from pathlib import Path
 from typing import Any, AsyncGenerator
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -929,6 +930,16 @@ async def get_eval_report():
     if not report_path.exists():
         raise HTTPException(status_code=404, detail="尚未生成评测报告，请先运行 scripts/run_benchmark.sh")
     return json.loads(report_path.read_text(encoding="utf-8"))
+
+
+@app.get("/api/sandbox/artifacts/{filename}")
+async def get_sandbox_artifact(filename: str):
+    """提供 aegis-sandbox 联动生成的财务对账图表等产物只读下载（防路径穿越）。"""
+    safe_name = Path(filename).name
+    target = PROJECT_ROOT / "data" / "artifacts" / "sandbox" / safe_name
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail=f"未找到沙箱产物 {safe_name}")
+    return FileResponse(str(target))
 
 
 # 托管前端静态构建产物（frontend/dist），支持单端口开发与 Docker 公网一键部署

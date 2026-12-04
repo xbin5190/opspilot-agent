@@ -13,6 +13,7 @@ class AgentPlan(BaseModel):
         "reconcile_order_payment",
         "search_knowledge_base",
         "create_refund_request",
+        "run_reconciliation_code_in_sandbox",
     ] | None = Field(default=None, description="当 action=call_tool 时的目标工具名")
     tool_args: dict[str, Any] = Field(default_factory=dict, description="工具入参字典")
     answer: str | None = Field(default=None, description="当 action=final_answer 时给买家的自然口语回复（不含 Markdown 与内部编号）")

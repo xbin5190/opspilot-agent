@@ -1,0 +1,137 @@
+{
+  "generated_at": "2026-12-04 14:52:56",
+  "aegis_mcp_url": "http://127.0.0.1:8090/mcp",
+  "direct_mcp_ms": 2196,
+  "e2e_langgraph_ms": 11307,
+  "total_elapsed_sec": 13.92,
+  "reconciliation_summary": {
+    "total_orders": 6,
+    "balanced_orders": 4,
+    "anomaly_orders": 2,
+    "total_payable_cny": 1875.0,
+    "total_paid_cny": 2475.0,
+    "total_diff_cny": 600.0,
+    "total_channel_fee_cny": 14.83,
+    "by_platform": [
+      {
+        "platform": "douyin",
+        "order_count": 2,
+        "total_payable": 548.0,
+        "total_paid": 548.0,
+        "total_diff": 0.0,
+        "anomaly_orders": 0
+      },
+      {
+        "platform": "pdd",
+        "order_count": 2,
+        "total_payable": 628.0,
+        "total_paid": 648.0,
+        "total_diff": 20.0,
+        "anomaly_orders": 1
+      },
+      {
+        "platform": "taobao",
+        "order_count": 2,
+        "total_payable": 699.0,
+        "total_paid": 1279.0,
+        "total_diff": 580.0,
+        "anomaly_orders": 1
+      }
+    ],
+    "anomaly_details": [
+      {
+        "order_id": "ORD-20261127-005",
+        "platform": "taobao",
+        "product_name": "企业刻字定制机械键盘",
+        "payable_amount": 580.0,
+        "total_paid": 1160.0,
+        "diff_amount": 580.0,
+        "ledger_count": 2,
+        "total_channel_fee": 6.96,
+        "anomaly_type": "DUPLICATE_CHARGE"
+      },
+      {
+        "order_id": "ORD-20261130-004",
+        "platform": "pdd",
+        "product_name": "智利车厘子 3J 礼盒 2.5kg",
+        "payable_amount": 259.0,
+        "total_paid": 279.0,
+        "diff_amount": 20.0,
+        "ledger_count": 1,
+        "total_channel_fee": 1.67,
+        "anomaly_type": "OVERCHARGED"
+      }
+    ]
+  },
+  "sandbox_metrics": {
+    "lease_acquire_ms": 0,
+    "step1_exec_ms": 1017,
+    "step1_memory_peak_mb": 88.62,
+    "step2_chart_exec_ms": 1113,
+    "step2_memory_peak_mb": 125.92,
+    "stateful_memory_reused": true
+  },
+  "artifacts": [
+    {
+      "filename": "sess-5_reconcile_diff.png",
+      "local_path": "data/artifacts/sandbox/sess-5_reconcile_diff.png",
+      "source_url": "http://127.0.0.1:8090/api/v1/artifacts/art-1796367165135-1",
+      "size_bytes": 87160,
+      "is_valid_png": true,
+      "mime": "image/png",
+      "sandbox_artifact_path": "/api/v1/artifacts/art-1796367165135-1",
+      "opspilot_preview_url": "/api/sandbox/artifacts/sess-5_reconcile_diff.png"
+    }
+  ],
+  "e2e_tools_called": [
+    "run_reconciliation_code_in_sandbox",
+    "search_knowledge_base"
+  ],
+  "e2e_reply_preview": "亲，全平台对账跑完了，结果给到您：一共 6 笔订单，账实一致 4 笔，异常 2 笔。订单应付合计 1875 元，流水实收合计 2475 元，整体多收了 600 元，渠道手续费合计 14.83 元。具体两笔异常是这样的，第一笔是淘宝的 ORD-20261127-005 企业刻字定制机械键盘，应付 580 元，实际扣了 1160 元，同一订单有两笔成功流水，属于网络重试引起的重复扣款，差额 580 元；第二笔是拼多多的 ORD-20261130-004 智利车厘子 3J 礼盒 2.5kg，应付 259 元，实收 279 元，单笔多扣 20 元，看着像运费或优惠券没抵扣干净。按咱们的对账口径，差额就",
+  "aegis_pool_stats_after": {
+    "capabilities": {
+      "namespaces": true,
+      "network_isolated": true,
+      "seccomp_bpf": true,
+      "cgroup_v2": true,
+      "stateful_worker": true
+    },
+    "pool": {
+      "warming": 0,
+      "idle": 2,
+      "leased": 0,
+      "dirty": 0,
+      "recycled_total": 2,
+      "warm_hits": 2,
+      "cold_misses": 0,
+      "total_acquired": 2,
+      "total_released": 2,
+      "total_create_errors": 3,
+      "low_watermark": 2,
+      "high_watermark": 4,
+      "max_total": 8
+    },
+    "provider": "bwrap",
+    "reconciler": {
+      "runs": 2,
+      "dirs_removed": 0,
+      "sockets_removed": 0,
+      "processes_killed": 0,
+      "scopes_killed": 0,
+      "last_run_at": "2026-12-04T14:52:54.829417627+08:00"
+    },
+    "scheduler": {
+      "max_concurrent_execs": 4,
+      "max_queue_depth": 32,
+      "queued": 0,
+      "in_flight": 0,
+      "total_submitted": 4,
+      "total_completed": 4,
+      "total_rejected_backpressure": 0,
+      "total_timeouts": 0,
+      "total_security_blocks": 0,
+      "total_leases_expired": 0
+    }
+  },
+  "all_passed": true
+}

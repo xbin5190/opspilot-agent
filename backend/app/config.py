@@ -40,6 +40,10 @@ class Settings(BaseSettings):
     daily_token_budget: int = 500000
     conversation_window_turns: int = 4
 
+    # 6. 外部安全代码执行沙箱 MCP（aegis-sandbox 双项目联动）
+    aegis_mcp_url: str = "http://127.0.0.1:8090/mcp"
+    aegis_timeout_sec: float = 25.0
+
     @property
     def is_postgres(self) -> bool:
         return self.database_url.startswith("postgresql")
